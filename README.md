@@ -83,17 +83,20 @@ reasoning as `reasoning_content`, `stop`, `seed`, `temperature`, `top_p`, `top_k
 ## Speed
 
 Measured with UD-Q2_K_XL (335 GB) on an MI50 with 32 GB, two 6-core Haswell Xeons, 160 GB of RAM and an NVMe SSD. Answers
-of 160 tokens, median of three runs after one to warm up:
+of 160 tokens through the server, temperature 0, median of three runs after one to warm up, in tokens/s:
 
-| Answer | one token at a time | with guesses (default) |
-|---|---|---|
-| Edit a piece of code | 20.9 tokens/s | 29.3 tokens/s |
-| Explain code with quotations | 19.0 | 19.6 |
-| Write a story | 23.3 | 23.2 |
-| Write new code | 21.2 | 21.6 |
+| Answer | llama.cpp | kira, one token at a time | kira with guesses (default) |
+|---|---|---|---|
+| Edit a piece of code | 4.4 | 21.9 | 29.8 |
+| Explain code with quotations | 4.2 | 20.8 | 21.2 |
+| Write a story | 4.6 | 26.0 | 25.0 |
+| Write new code | 4.2 | 22.5 | 21.6 |
 
-For comparison: llama.cpp showed about 4 tokens/s on the same machine. That was observed in use, not in a run of the test
-above.
+A prompt of 758 tokens, the first of its kind, took kira 4.5 s and llama.cpp 37 to 54 s.
+
+Both used the same file, a context of 65536 tokens and 12 threads. llama.cpp was commit 2cd6e67b0 with ROCm 6.3.3 and
+`--fit on`; `--numa distribute` was no faster and 24 threads were slower. With its own guesses (`--spec-type ngram-simple`)
+it edited the code at 6.2 tokens/s.
 
 | Prompt | |
 |---|---|
