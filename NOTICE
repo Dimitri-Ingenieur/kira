@@ -1,0 +1,17 @@
+kira - Kernel Inference Runtime Accelerator
+Copyright 2026 The kira authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes material from other projects under their own licenses:
+
+ggml / llama.cpp (https://github.com/ggml-org/llama.cpp)
+  Copyright (c) 2023-2026 The ggml authors, MIT License, see LICENSES/MIT-ggml.txt
+  Used for: the codebooks of the IQ2 and IQ3 formats in src/iq_grids.h
+
+DeepSeek-V4.1-Flash (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
+  Copyright (c) 2023 DeepSeek, MIT License, see LICENSES/MIT-DeepSeek.txt
+  Used for: the wording of the prompt format in src/chat.cpp, after encoding/encoding.py
+
+Unicode Character Database (https://www.unicode.org/ucd/)
+  Copyright (c) 1991-2026 Unicode, Inc., Unicode License v3, see LICENSES/Unicode-3.0.txt
+  Used for: the character classes in src/unicode_tables.h

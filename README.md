@@ -1,0 +1,166 @@
+# kira
+
+**Kernel Inference Runtime Accelerator**: an inference engine for DeepSeek V4.1 Flash (GGUF architecture `deepseek41`) on a
+single graphics card. The model is far larger than the memory of such a card, so VRAM, RAM and SSD together hold it. No
+llama.cpp, no PyTorch: C++17 with its own kernels for the CPU and for AMD and NVIDIA cards.
+
+- OpenAI-compatible server with streaming, tool calls and reasoning, plus a chat in the terminal
+- experts are spread over VRAM, RAM and SSD and move by how often they are used
+- GPU, CPU cores and SSD work at the same time
+- where the text repeats itself, such as code that is being edited, several tokens are computed in one pass
+- a self test that compares every GPU kernel with the CPU on your machine, without a model
+
+## Requirements
+
+| | |
+|---|---|
+| GPU | AMD with ROCm, or NVIDIA from the GTX 10 series on (sm_60) with the driver alone |
+| CPU | x86-64 or 64-bit ARM; AVX2, FMA and F16C are much faster than anything less |
+| Memory | about 11 GB of VRAM before the first expert; beyond that, the more VRAM and RAM the faster |
+| Disk | an NVMe SSD for the model: the Engram tables and the least used experts are read from it while the model runs |
+| System | Linux, g++ and make; the ROCm compiler for AMD, a clang with the target nvptx64 for NVIDIA (no CUDA SDK) |
+
+What has been tried:
+
+| | with the real model | only with the small test models |
+|---|---|---|
+| AMD | Instinct MI50 (gfx906), ROCm 6.3.3 | |
+| NVIDIA | | Quadro P2000 (sm_61) |
+| CPU | x86-64 with AVX2 | SSE2, SSSE3 and AVX; ARM in an emulator |
+
+Other AMD cards (`make GPU="gfx1100 gfx90a"`, for example) compile but have not been run. `kira selftest` tells whether a
+card computes correctly.
+
+Expert weights may be IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S or MXFP4. Development used the variant UD-Q2_K_XL of
+[unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF).
+
+## Building
+
+```sh
+make -j                 # for the cards and the CPU of this machine
+make help               # other cards, other CPUs, without a card
+make check              # quick tests, need neither a card nor a model
+./kira selftest         # all GPU kernels against the CPU; or a part: selftest small | wide | speed
+```
+
+The self test needs 1.5 GB in `/tmp` (or `TMPDIR`) and takes a few minutes, because the CPU recomputes everything the GPU
+does. `speed` measures and wants the machine for itself.
+
+## Running
+
+```sh
+M=/path/to/model        # the directory with the .gguf parts, or the one above it
+./kira serve $M         # OpenAI API on http://127.0.0.1:8081/v1
+./kira chat  $M         # in the terminal
+./kira run   $M -p "Hello"
+./kira bench $M         # speed, and where the time goes
+./kira info  $M         # what is in the file
+```
+
+By default the engine takes the free VRAM and RAM except for 0.7 GB and 8 GB, so close other large programs first. The
+server listens on this machine only; with `--host 0.0.0.0` others can reach it, and then it should have an `--api-key`.
+Connections are not encrypted.
+
+### API
+
+`/v1/chat/completions` and `/v1/completions` (both also with `stream`), `/v1/models`, `/health`, `/stats`. Tool calls,
+reasoning as `reasoning_content`, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p` and repetition penalties.
+`reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or 1 to 100) or
+`chat_template_kwargs.enable_thinking` control the reasoning. Requests are computed one after the other.
+`response_format` is ignored.
+
+### Settings
+
+| | |
+|---|---|
+| `--ubatch 4096` | more: faster long prompts; less: more VRAM for experts |
+| `--ctx 65536` | each 65536 tokens take about 0.2 GB of VRAM |
+| `--ram-keep-gb 8`, `--vram-keep-gb 0.7` | what stays free |
+| `--no-guess` | computes one token at a time, even where the text repeats itself |
+| `--usage FILE` | statistics of the experts, by default in `~/.cache/kira`; with them the next start is faster at once |
+| `ttm.pages_limit=...` | Linux lets the GPU read only about half of the RAM directly, the rest goes through a buffer. The engine prints the right value for the kernel command line when it starts |
+
+## Speed
+
+Measured with UD-Q2_K_XL (335 GB) on an MI50 with 32 GB, two 6-core Haswell Xeons, 160 GB of RAM and an NVMe SSD. Answers
+of 160 tokens, median of three runs after one to warm up:
+
+| Answer | one token at a time | with guesses (default) |
+|---|---|---|
+| Edit a piece of code | 20.9 tokens/s | 29.3 tokens/s |
+| Explain code with quotations | 19.0 | 19.6 |
+| Write a story | 23.3 | 23.2 |
+| Write new code | 21.2 | 21.6 |
+
+| Prompt | |
+|---|---|
+| 512 tokens | 78 tokens/s |
+| 8192 tokens | 316 tokens/s |
+| 16384 tokens | 345 tokens/s |
+
+The first answer about a new subject is slower, 14 to 20 tokens/s, until its experts have moved to VRAM. Without any
+statistics, at the very first start, it was 8 tokens/s.
+
+## Correctness
+
+| Checked | Result |
+|---|---|
+| Logits of the real model against llama.cpp, 1023 positions | the same most likely token in 986; perplexity 4.865 against 4.887. Neither is exact, both round the inputs of the experts to 8 bits on the CPU |
+| Tokenizer against llama.cpp | 7203 texts with 237,359 tokens, no difference |
+| GPU kernels | `kira selftest`: every kernel against the same kernel on the CPU |
+| Pruned prompts, checkpoints, prompt reuse, stopped prompts | `tests/t_state.cpp`: the logits of the plain evaluation |
+| Guessed tokens | `tests/t_writer.cpp`: the logits of the plain evaluation |
+| Failing reads from the SSD | `tests/t_fault.cpp`: an error message, and correct results afterwards |
+
+## How it works
+
+- **Every expert exists exactly once**, in VRAM, in RAM or on the SSD, so the memories add up. The GPU computes its
+  experts, the CPU those in RAM. A missing one is read and takes the place of the least used one in RAM. In the
+  background the most used ones move to VRAM.
+- **Reordered weights, same bits.** While loading, blocks are arranged in panels of 64 rows: the CPU reads them strictly
+  forward, and on the GPU each of the 64 lanes of a wave owns a row. Both use the same bytes, so a move is a copy.
+- **CPU:** kernels with 8-bit activations, written once over `src/simd.h`; each NUMA node computes its share of the rows from its own RAM.
+- **Prompts:** in each layer the GPU takes the experts with the most tokens and the CPU those with the fewest, until they
+  meet. The upper layers compute only the tokens that the result depends on, which is exact.
+- **Engram** (tables on the SSD) is read while the GPU is already computing.
+- **Conversations** continue from the last position they share with an earlier prompt; a few of them stay in RAM while others
+  are being answered.
+- **Guesses:** when the last tokens occurred before, the up to three tokens that followed them are computed along with the
+  next one. The sampler picks every token from the model's own logits and wrong guesses are taken back, so the answers stay
+  the model's. The engine keeps score and guesses only where that saves time.
+
+## Troubleshooting
+
+- `no usable graphics card`: the message says what is missing. For AMD, `rocminfo` must list the card, and the user must
+  be in the groups `render` and `video`; for NVIDIA, `nvidia-smi` must list it.
+- `hipMalloc failed`: try `--vram-keep-gb 1.5`. Process killed by the system: `--ram-keep-gb 12`.
+- The self test reports `WRONG`: the table names the kernel. Please attach the output to the issue.
+- The text makes no sense although the self test passes: try `--no-swap --no-stream`, then `KIRA_CPU_EXACT=1` (computes the
+  experts in RAM with floats, very slow). What helps shows where the error is.
+
+## Not included
+
+Speculative decoding with a draft model, images, several requests at once, enforced JSON, other models.
+
+## Source files
+
+| | |
+|---|---|
+| `src/engine.*`, `src/model.*` | forward pass, dense weights, Engram |
+| `src/experts.*`, `src/iopool.h` | placement and movement of the experts |
+| `src/writer.*`, `src/sampler.*` | writing the answer, guesses |
+| `src/cpu_kernels.*`, `src/simd.h`, `src/cpu_moe.*`, `src/pool.*` | CPU part |
+| `src/kernels.inl`, `src/kernel_args.h`, `src/dispatch.inl` | GPU kernels |
+| `src/gpu.*`, `src/gpu_hip.cpp`, `src/gpu_cuda*.cpp`, `src/gpu_emu.cpp` | GPU runtimes: AMD, NVIDIA and the emulation on the CPU |
+| `src/gguf.*`, `src/quant.*`, `src/layout.h` | files and weight formats |
+| `src/tokenizer.*`, `src/chat.*`, `src/server.*`, `src/json.*`, `src/main.cpp` | text, API, command line |
+| `src/selftest.*`, `src/tiny.*`, `tests/` | checks; `tests/oracle.cpp` and `tests/t_tok.cpp` need llama.cpp for comparison |
+
+## License
+
+[Apache License 2.0](LICENSE). Parts come from other projects under their own licenses (MIT and Unicode-3.0): the
+codebooks of the IQ formats from ggml, the wording of the prompt format from DeepSeek and the character classes from the
+Unicode Character Database. [NOTICE](NOTICE) lists them. The model itself is not part of this project and has its own
+license.
+
+This project is not affiliated with DeepSeek, AMD or NVIDIA.

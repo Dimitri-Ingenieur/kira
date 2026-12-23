@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+#include "chat.h"
+#include <algorithm>
+
+#define DSML "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c"            // ｜DSML｜
+static const char * BOS = "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>";
+static const char * EOS = "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>";
+static const char * SYSTEM = "<\xef\xbd\x9cSystem\xef\xbd\x9c>";
+static const char * USER = "<\xef\xbd\x9cUser\xef\xbd\x9c>";
+static const char * ASSISTANT = "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>";
+
+namespace {
+struct Writer {                                   // neighbouring pieces of text are tokenised together
+    const Tokenizer & t;
+    std::vector<int> ids;
+    std::string open;
+    void flush() { if (!open.empty()) t.plain(open, ids); open.clear(); }
+    void text(const std::string & s) { open += s; }                   // of the user or the model: taken literally
+    void form(const std::string & s) {                                // of the format: may hold special tokens
+        for (size_t i = 0; i < s.size();) {
+            const int id = t.special_at(s, i);
+            if (id < 0) { open += s[i++]; continue; }
+            flush();
+            ids.push_back(id);
+            i += t.bytes(id).size();
+        }
+    }
+};
+}  // namespace
+
+static std::string text_of(const Json * c) {      // a string, or a list of text blocks
+    if (!c || c->is(Json::NUL)) return "";
+    if (c->is(Json::STR)) return c->s;
+    KIRA_CHECK(c->is(Json::ARR), "message content must be a string or a list");
+    std::string r;
+    for (size_t i = 0; i < c->a.size(); i++) {
+        const Json & p = c->a[i];
+        const std::string ty = p.str("type", p.is(Json::STR) ? "text" : "");
+        KIRA_CHECK(ty == "text" || ty == "input_text" || ty == "output_text", "content of type '%s' is not supported (text only)", ty.c_str());
+        if (i) r += "\n\n";
+        r += p.is(Json::STR) ? p.s : p.str("text");
+    }
+    return r;
+}
+static Json arguments_of(const Json & f) {
+    const Json * a = f.get("arguments");
+    if (!a) return Json::object();
+    Json v = *a;
+    for (int i = 0; i < 2 && v.is(Json::STR); i++) {
+        if (v.s.find_first_not_of(" \t\r\n") == std::string::npos) return Json::object();
+        try { v = Json::parse(v.s); } catch (const std::exception &) { break; }
+    }
+    if (!v.is(Json::OBJ)) { Json o = Json::object(); o.set("arguments", v); return o; }
+    return v;
+}
+static void write_tools(Writer & w, const Json & tools) {
+    w.form("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<" DSML " calls>\" block like the following:\n\n"
+           "<" DSML " calls>\n<" DSML " invoke name=\"$TOOL_NAME\">\n<" DSML " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" DSML " parameter>\n...\n"
+           "</" DSML " invoke>\n<" DSML " invoke name=\"$TOOL_NAME2\">\n...\n</" DSML " invoke>\n</" DSML " calls>\n\n"
+           "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n"
+           "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n"
+           "Otherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    for (size_t i = 0; i < tools.a.size(); i++) {
+        const Json * f = tools.a[i].get("function");
+        if (i) w.text("\n");
+        w.text((f ? *f : tools.a[i]).dump(true));
+    }
+    w.form("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+}
+
+int effort_of(const std::string & s) {
+    if (s == "minimal" || s == "low") return 50;
+    if (s == "medium" || s == "high" || s == "xhigh") return 75;
+    if (s == "max") return 100;
+    char * e;
+    const long v = strtol(s.c_str(), &e, 10);
+    return !s.empty() && !*e && v >= 1 && v <= 100 ? (int) v : 0;
+}
+std::vector<int> chat_prompt(const Tokenizer & t, const Json & msgs, const Json * tools, const ChatOptions & o) {
+    KIRA_CHECK(msgs.is(Json::ARR) && !msgs.a.empty(), "messages must be a list with at least one entry");
+    if (tools && (!tools->is(Json::ARR) || tools->a.empty())) tools = nullptr;
+    const int n = (int) msgs.a.size();
+    enum Role { SYS, USR, TOOL, ASS };
+    std::vector<Role> role;
+    int last_user = -1;
+    for (int i = 0; i < n; i++) {
+        const std::string r = msgs.a[(size_t) i].str("role");
+        KIRA_CHECK(r == "system" || r == "developer" || r == "user" || r == "tool" || r == "assistant", "message %d has the unknown role '%s'", i, r.c_str());
+        role.push_back(r == "user" ? USR : r == "tool" ? TOOL : r == "assistant" ? ASS : SYS);
+        if (role.back() == USR || (role.back() == SYS && i)) last_user = i;
+    }
+    // earlier reasoning is left out, except when there are tools
+    auto reasons = [&](int i) { return o.think && (tools || i >= last_user); };
+    Writer w{t, {}, ""};
+    w.form(BOS);
+    const bool sys = role[0] == SYS;
+    if (sys || tools || o.think) w.form(SYSTEM);
+    if (o.think) w.text(strf("Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n", vmin(100, vmax(1, o.effort))));
+    if (sys) w.text(text_of(msgs.a[0].get("content")));
+    if (tools) { w.text("\n\n"); write_tools(w, *tools); }
+
+    std::vector<std::string> call_ids;            // of the last assistant message
+    for (int i = sys; i < n; i++) {
+        const Json & m = msgs.a[(size_t) i];
+        if (role[(size_t) i] == ASS) {
+            const bool last = i == n - 1;         // a started answer that the model shall continue
+            const std::string why = m.str("reasoning_content", m.str("reasoning")), said = text_of(m.get("content"));
+            const Json * calls = m.get("tool_calls");
+            if (calls && (!calls->is(Json::ARR) || calls->a.empty())) calls = nullptr;
+            if (reasons(i)) {
+                w.text(why);
+                if (!last || !said.empty() || calls) w.form("</think>");
+            }
+            w.text(said);
+            call_ids.clear();
+            if (calls) {
+                w.form("\n\n<" DSML " calls>\n");
+                for (size_t k = 0; k < calls->a.size(); k++) {
+                    const Json & c = calls->a[k], & f = c.get("function") ? *c.get("function") : c;
+                    call_ids.push_back(c.str("id"));
+                    if (k) w.text("\n");
+                    w.form("<" DSML " invoke name=\"");
+                    w.text(f.str("name"));
+                    w.form("\">\n");
+                    const Json args = arguments_of(f);
+                    for (size_t q = 0; q < args.o.size(); q++) {
+                        const Json & v = args.o[q].second;
+                        if (q) w.text("\n");
+                        w.form("<" DSML " parameter name=\"");
+                        w.text(args.o[q].first);
+                        w.form(v.is(Json::STR) ? "\" string=\"true\">" : "\" string=\"false\">");
+                        w.text(v.is(Json::STR) ? v.s : v.dump(true));
+                        w.form("</" DSML " parameter>");
+                    }
+                    w.form("\n</" DSML " invoke>");
+                }
+                w.form("\n</" DSML " calls>");
+            }
+            if (!last || calls) w.form(EOS);
+            continue;
+        }
+        // a run of user messages and tool results is one turn; results in the order of the calls
+        std::vector<int> turn;
+        int e = i;
+        if (role[(size_t) i] == SYS) { w.form(SYSTEM); turn.push_back(e++); }
+        else {
+            w.form(USER);
+            while (e < n && (role[(size_t) e] == USR || role[(size_t) e] == TOOL)) turn.push_back(e++);
+            auto at = [&](int k) { return std::find(call_ids.begin(), call_ids.end(), msgs.a[(size_t) k].str("tool_call_id")) - call_ids.begin(); };
+            for (size_t a = 0; a < turn.size();) {
+                size_t b = a;
+                while (b < turn.size() && role[(size_t) turn[b]] == TOOL) b++;
+                std::stable_sort(turn.begin() + (long) a, turn.begin() + (long) b, [&](int x, int y) { return at(x) < at(y); });
+                a = b + 1;
+            }
+        }
+        for (size_t k = 0; k < turn.size(); k++) {
+            const Json & x = msgs.a[(size_t) turn[k]];
+            if (k) w.text("\n\n");
+            const bool res = role[(size_t) turn[k]] == TOOL;
+            if (res) w.form("<tool_result>");
+            w.text(text_of(x.get("content")));
+            if (res) w.form("</tool_result>");
+        }
+        i = e - 1;
+        if (e == n || role[(size_t) e] == ASS) { w.form(ASSISTANT); w.form(reasons(e == n ? n : e) ? "<think>" : "</think>"); }
+    }
+    w.flush();
+    return w.ids;
+}
+
+// ---------------------------------------------------------------------------------------------------- the answer
+static const std::string kCalls = "<" DSML " calls", kInvoke = "<" DSML " invoke name=\"", kInvokeEnd = "</" DSML " invoke>",
+                         kParam = "<" DSML " parameter name=\"", kParamEnd = "</" DSML " parameter>";
+
+static size_t held(const std::string & s, const std::string & mark) {     // length of the longest end of s that starts mark
+    for (size_t n = vmin(s.size(), mark.size() - 1); n; n--) if (s.compare(s.size() - n, n, mark, 0, n) == 0) return n;
+    return 0;
+}
+void ChatParser::scan_calls(std::vector<ToolCall> & calls) {
+    for (;;) {
+        const size_t a = buf.find(kInvoke), e = a == std::string::npos ? a : buf.find(kInvokeEnd, a);
+        if (e == std::string::npos) return;
+        const std::string x = buf.substr(a + kInvoke.size(), e - a - kInvoke.size());
+        buf.erase(0, e + kInvokeEnd.size());
+        ToolCall c;
+        const size_t q = x.find("\">");
+        c.name = x.substr(0, q);
+        Json args = Json::object();
+        for (size_t p = 0; (p = x.find(kParam, p)) != std::string::npos;) {
+            p += kParam.size();
+            const size_t nm = x.find('"', p), gt = nm == std::string::npos ? nm : x.find('>', nm), end = gt == std::string::npos ? gt : x.find(kParamEnd, gt);
+            if (end == std::string::npos) break;
+            const std::string key = x.substr(p, nm - p), val = x.substr(gt + 1, end - gt - 1);
+            const bool str = x.substr(nm, gt - nm).find("string=\"false\"") == std::string::npos;
+            Json v(val);
+            if (!str) { try { v = Json::parse(val); } catch (const std::exception &) {} }
+            args.set(key, v);
+            p = end;
+        }
+        c.args = args.dump(true);
+        calls.push_back(c);
+        n_calls++;
+    }
+}
+bool ChatParser::feed(const std::string & bytes, std::string & reasoning, std::string & content, std::vector<ToolCall> & calls) {
+    if (stopped) return false;
+    if (think) {
+        if (flush_think) { reasoning += buf; buf.clear(); think = flush_think = false; }
+        else {
+            buf += bytes;
+            const size_t n = utf8_complete(buf);
+            reasoning.append(buf, 0, n);
+            buf.erase(0, n);
+            return true;
+        }
+    }
+    flush_think = false;
+    buf += bytes;
+    if (in_calls) { scan_calls(calls); return true; }
+    if (with_tools) {
+        const size_t p = buf.find(kCalls);
+        if (p != std::string::npos) {
+            size_t q = p;
+            while (q && p - q < 2 && buf[q - 1] == '\n') q--;
+            content.append(buf, 0, q);
+            buf.erase(0, p + kCalls.size());
+            in_calls = true;
+            scan_calls(calls);
+            return true;
+        }
+    }
+    size_t cut = std::string::npos;
+    for (auto & s : stop) if (!s.empty()) cut = vmin(cut, buf.find(s));
+    if (cut != std::string::npos) { content.append(buf, 0, cut); buf.clear(); stopped = true; return false; }
+    size_t keep = buf.size() - utf8_complete(buf);
+    if (with_tools) keep = vmax(keep, vmax(held(buf, "\n\n" + kCalls), held(buf, kCalls)));
+    for (auto & s : stop) if (!s.empty()) keep = vmax(keep, held(buf, s));
+    content.append(buf, 0, buf.size() - keep);
+    buf.erase(0, buf.size() - keep);
+    return true;
+}
+void ChatParser::finish(std::string & reasoning, std::string & content, std::vector<ToolCall> & calls) {
+    if (stopped) return;
+    if (in_calls) { scan_calls(calls); if (!n_calls) content += "<" DSML " calls" + buf; }      // cut off inside: show what there is
+    else (think ? reasoning : content) += buf;
+    buf.clear();
+}

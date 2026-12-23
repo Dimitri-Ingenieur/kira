@@ -1,0 +1,18 @@
+# build results
+/build/
+/kira
+/kira-emu
+
+# models and data
+*.gguf
+*.usage
+__pycache__/
+
+# local settings
+/.claude/
+/.vscode/
+/.idea/
+*.local
+core
+core.*
+*.log
