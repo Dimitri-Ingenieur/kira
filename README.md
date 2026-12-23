@@ -92,6 +92,9 @@ of 160 tokens, median of three runs after one to warm up:
 | Write a story | 23.3 | 23.2 |
 | Write new code | 21.2 | 21.6 |
 
+For comparison: llama.cpp showed about 4 tokens/s on the same machine. That was observed in use, not in a run of the test
+above.
+
 | Prompt | |
 |---|---|
 | 512 tokens | 78 tokens/s |
