@@ -39,7 +39,7 @@ void GpuTimes::add(const std::string & what, double t, size_t bytes) {
 void GpuTimes::add(Queue q, double t, size_t bytes) { add(q == Q_UP ? "copy up" : q == Q_DOWN ? "copy down" : "copy in the main queue", t, bytes); }
 void GpuTimes::add(KernelId k, int type, double t) {
     static const char * const names[KN_COUNT] = {"matvec", "gateup", "down", "act", "hcpost", "hcfin", "engram", "prep", "comp1", "comp2", "score",
-                                                 "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "embed"};
+                                                 "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "embed", "vnorm", "vqkv", "vattn"};
     add(k == KN_GEMM ? strf("gemm %d x 64", type) : type ? strf("%s %s", names[k], type_name(type)) : std::string(names[k]), t);
 }
 void GpuTimes::print() {

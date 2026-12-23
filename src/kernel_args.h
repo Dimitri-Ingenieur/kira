@@ -31,6 +31,9 @@ enum KernelId : int {
     KN_FILL,        // zero floats
     KN_ADD,         // y += a + b
     KN_EMBED,       // four copies of the token embeddings
+    KN_VNORM,       // vision: residual sum and norm
+    KN_VQKV,        // vision: queries, keys and values per head, with their rotation
+    KN_VATTN,       // vision: attention of all patches to all patches
     KN_COUNT
 };
 
@@ -176,4 +179,21 @@ struct GemmArgs {
 struct RopeArgs { float * q; const float * rope; int n_head, dim, stride; };
 struct FillArgs { float * p; size_t n; };
 struct AddArgs { float * y; const float * a; const float * b; size_t n; };     // b may be null
+// The vision encoder: heads of 64 dimensions, D = 64 * heads <= 1024
+struct VNormArgs {
+    float * x;                      // [patch][D]
+    const float * add, * bias;      // x += add + bias; each may be null
+    const float * w;                // [D]
+    float * y;                      // [patch][D] = norm(x) * w; may be the same memory as add
+    int D;
+    float eps;
+};
+struct VQkvArgs {
+    const float * qkv, * bias;      // [patch][3 * D], [3 * D]
+    const float * rope;             // [patch][32][cos,sin]
+    unsigned int * q, * k;          // [head][n][32] pairs of fp16; q with the factor 1/8 of the scores
+    float * v;                      // [head][n][64]
+    int heads, n, first;            // all patches, the first one of this launch
+};
+struct VAttnArgs { const unsigned int * q, * k; const float * v; float * y; int heads, n; };       // y [patch][D]
 struct EmbedArgs { const float * e; float * X; int D; };                       // e [tok][D] (host memory)

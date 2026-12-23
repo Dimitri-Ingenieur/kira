@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 #include "chat.h"
+#include "picture.h"
 #include <algorithm>
 
 #define DSML "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c"            // ｜DSML｜
@@ -36,11 +37,23 @@ static std::string text_of(const Json * c) {      // a string, or a list of text
     for (size_t i = 0; i < c->a.size(); i++) {
         const Json & p = c->a[i];
         const std::string ty = p.str("type", p.is(Json::STR) ? "text" : "");
-        KIRA_CHECK(ty == "text" || ty == "input_text" || ty == "output_text", "content of type '%s' is not supported (text only)", ty.c_str());
+        KIRA_CHECK(ty == "text" || ty == "input_text" || ty == "output_text", "content of type '%s' is not supported%s", ty.c_str(), is_picture(p) ? " here" : "");
         if (i) r += "\n\n";
         r += p.is(Json::STR) ? p.s : p.str("text");
     }
     return r;
+}
+// Text and pictures of a message.  Pictures stand between the texts like another piece of text.
+static void write_content(Writer & w, const Json * c, const PictureTokens & pictures) {
+    if (!c || !c->is(Json::ARR) || std::none_of(c->a.begin(), c->a.end(), is_picture)) { w.text(text_of(c)); return; }
+    KIRA_CHECK(pictures, "this server cannot see pictures: it was started without the vision file (--mmproj)");
+    for (size_t i = 0; i < c->a.size(); i++) {
+        if (i) w.text("\n\n");
+        if (is_picture(c->a[i])) { w.flush(); const std::vector<int> v = pictures(c->a[i]); w.ids.insert(w.ids.end(), v.begin(), v.end()); continue; }
+        Json one = Json::array();
+        one.add(c->a[i]);
+        w.text(text_of(&one));
+    }
 }
 static Json arguments_of(const Json & f) {
     const Json * a = f.get("arguments");
@@ -76,7 +89,7 @@ int effort_of(const std::string & s) {
     const long v = strtol(s.c_str(), &e, 10);
     return !s.empty() && !*e && v >= 1 && v <= 100 ? (int) v : 0;
 }
-std::vector<int> chat_prompt(const Tokenizer & t, const Json & msgs, const Json * tools, const ChatOptions & o) {
+std::vector<int> chat_prompt(const Tokenizer & t, const Json & msgs, const Json * tools, const ChatOptions & o, const PictureTokens & pictures) {
     KIRA_CHECK(msgs.is(Json::ARR) && !msgs.a.empty(), "messages must be a list with at least one entry");
     if (tools && (!tools->is(Json::ARR) || tools->a.empty())) tools = nullptr;
     const int n = (int) msgs.a.size();
@@ -96,7 +109,7 @@ std::vector<int> chat_prompt(const Tokenizer & t, const Json & msgs, const Json 
     const bool sys = role[0] == SYS;
     if (sys || tools || o.think) w.form(SYSTEM);
     if (o.think) w.text(strf("Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n", vmin(100, vmax(1, o.effort))));
-    if (sys) w.text(text_of(msgs.a[0].get("content")));
+    if (sys) write_content(w, msgs.a[0].get("content"), pictures);
     if (tools) { w.text("\n\n"); write_tools(w, *tools); }
 
     std::vector<std::string> call_ids;            // of the last assistant message
@@ -159,7 +172,7 @@ std::vector<int> chat_prompt(const Tokenizer & t, const Json & msgs, const Json 
             if (k) w.text("\n\n");
             const bool res = role[(size_t) turn[k]] == TOOL;
             if (res) w.form("<tool_result>");
-            w.text(text_of(x.get("content")));
+            write_content(w, x.get("content"), pictures);
             if (res) w.form("</tool_result>");
         }
         i = e - 1;

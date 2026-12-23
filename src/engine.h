@@ -6,7 +6,9 @@
 #include "gpu.h"
 #include "iopool.h"
 #include "model.h"
+#include "picture.h"
 #include "pool.h"
+#include "vision.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -14,6 +16,8 @@
 
 struct EngineOptions {
     std::string model;
+    std::string vision;                           // the mmproj file; empty: no pictures
+    std::shared_ptr<Pictures> pictures;           // those of the prompts; needed with `vision`
     int device = 0;
     bool emulate = false;                         // run the GPU kernels on the CPU (tests)
     int ctx = 32768;
@@ -26,7 +30,7 @@ struct EngineOptions {
     std::function<std::unique_ptr<Gpu>()> open_gpu;       // instead of `device` (self test)
 };
 
-struct Profile { double route_wait = 0, few = 0, launch = 0, engram = 0, total = 0; u64 tokens = 0, launches = 0; };
+struct Profile { double vision = 0, route_wait = 0, few = 0, launch = 0, engram = 0, total = 0; u64 tokens = 0, launches = 0; };
 
 class Engine {
 public:
@@ -44,10 +48,11 @@ public:
     // Conversations may take turns: what one of them overwrites waits in the RAM until its text goes on.
     int  reuse(const std::vector<int> & prompt);
     void clear();                                 // forgets everything
-    // Appends tokens.  Returns the logits of the last one, or of all n when `all` is set (slower, for tests and drafts).
+    // Appends tokens; those below zero are positions of pictures, which somebody must hold until then.  Returns the logits of the last one, or of all n when `all` is set (slower, for tests and drafts).
     const float * eval(const int * tok, int n, bool all = false);
     // Called between the passes of a long prompt; `false` stops the work: eval returns nullptr and keeps what is done.
     std::function<bool(int done, int total)> on_progress;
+    void see(Picture & p);                        // the vision encoder: fills p.rows (vision.cpp); eval calls it where they are missing
     void checkpoint(int back = 0);                // remembers the state `back` tokens before the current position
     void drop(int n);                             // takes back the last n tokens (n <= tokens of the last eval)
 
@@ -63,6 +68,8 @@ private:
     void hcpost(int first, int n, const float * a, const float * b, const float * c, const float * mix, const HcWeights * next);
     void hcfin(int first, int n, const HcWeights * w, float * mix, const float * pre, const float * norm, bool to_host);
     void route(int il, int first, int n);
+    void embed(int pos0, int n);
+    bool look(const int * tok, int n, const std::function<bool()> & go_on);
     int  need(int il, int end, bool all) const;   // first position whose input to layer il is needed
     template <class T> T * dev(size_t n) { T * p = (T *) gpu->alloc(n * sizeof(T)); owned.push_back(p); return p; }
     template <class T> T * host(size_t n) { T * p = (T *) gpu->alloc_host(n * sizeof(T)); owned_h.push_back(p); return p; }
@@ -74,6 +81,9 @@ private:
     std::unique_ptr<IoPool> io;
     std::unique_ptr<Model> model;
     std::unique_ptr<Engram> engram;
+    std::unique_ptr<Vision> vis;
+    std::deque<PicturePtr> seen;                  // pictures whose rows are there, the latest at the end
+    size_t work_n = 0;                            // bytes at X: between two passes the vision encoder computes there
     std::unique_ptr<Experts> exp;
     std::vector<void *> owned, owned_h;
 

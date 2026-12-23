@@ -39,7 +39,7 @@ struct LayerWeights {
     float * attn_norm = nullptr, * qa_norm = nullptr, * kv_norm = nullptr, * sinks = nullptr, * ffn_norm = nullptr;
     float * cmp_norm = nullptr, * ik_norm = nullptr, * engram_gate = nullptr;
     HcWeights hc_attn, hc_ffn;
-    std::vector<float> bias;                      // routing bias, used on the host
+    std::vector<float> bias, bias_vl;             // routing bias, used on the host; the second for the positions of pictures
 };
 
 class Model {
@@ -74,6 +74,7 @@ public:
     Engram(const Gguf & g, const HParams & hp, IoPool & io);
     ~Engram() { for (auto & q : grp) while (q->open.load()) cpu_relax(); }
     int cols() const { return n_cols; }
+    // Tokens below zero (pictures) take part in no n-gram: what comes after them sees padding, and they get no rows.
     // hist[i] = token at position pos0 - (ngram-1) + i; starts the reads for tokens pos0 .. pos0+n-1
     void start(const int * hist, i64 pos0, int n);
     // waits and writes the rows of module e for tokens first .. first+cnt-1 as floats [cnt][cols*dim]

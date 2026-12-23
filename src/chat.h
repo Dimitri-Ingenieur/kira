@@ -5,6 +5,7 @@
 #pragma once
 #include "json.h"
 #include "tokenizer.h"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -13,8 +14,10 @@ struct ChatOptions {
     int effort = 75;                              // 1..100, a hint to the model and not a limit
 };
 int effort_of(const std::string & s);             // a number or a name as in the model's own template; 0 = neither
-// messages in OpenAI's format; tools may be null.  Text of the messages never turns into control tokens.
-std::vector<int> chat_prompt(const Tokenizer & t, const Json & messages, const Json * tools, const ChatOptions & o);
+typedef std::function<std::vector<int>(const Json & block)> PictureTokens;      // content block with a picture -> its tokens
+// messages in OpenAI's format; tools may be null.  Text of the messages never turns into control tokens.  Without `pictures`
+// they must not hold any.
+std::vector<int> chat_prompt(const Tokenizer & t, const Json & messages, const Json * tools, const ChatOptions & o, const PictureTokens & pictures = {});
 
 struct ToolCall { std::string name, args; };      // args: JSON object as text
 

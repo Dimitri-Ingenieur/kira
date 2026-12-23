@@ -1110,6 +1110,101 @@ KERNEL(1024) void k_embed(EmbedArgs a) {   // 1024 lanes, group = token
     }
 }
 
+// ------------------------------------------------------------------------------------------------- pictures
+KERNEL(64) void k_vnorm(VNormArgs a) {   // 64 lanes with 4 x 4 numbers each; group = patch
+    SHARED float S[64];
+    SHARED float S2[32];
+    const size_t o = (size_t) GID * a.D;
+    const int nj = a.D / 256;
+    v4u x[4], w[4];
+    float s = 0;
+    UNROLL(4) for (int j = 0; j < 4; j++) if (j < nj) {
+        const int i = 256 * j + 4 * TID;
+        x[j] = ld4(a.x + o + i);
+        w[j] = ld4(a.w + i);
+        if (a.add) { const v4u u = ld4(a.add + o + i); UNROLL(4) for (int k = 0; k < 4; k++) x[j][k] = as_u(as_f(x[j][k]) + as_f(u[k])); }
+        if (a.bias) { const v4u u = ld4(a.bias + i); UNROLL(4) for (int k = 0; k < 4; k++) x[j][k] = as_u(as_f(x[j][k]) + as_f(u[k])); }
+        UNROLL(4) for (int k = 0; k < 4; k++) s = fma_(as_f(x[j][k]), as_f(x[j][k]), s);
+    }
+    s = sum512(S, S2, s, TID, 64);
+    s = 1.0f / SQRTF(s / (float) a.D + a.eps);
+    UNROLL(4) for (int j = 0; j < 4; j++) if (j < nj) {
+        const int i = 256 * j + 4 * TID;
+        if (a.add || a.bias) st4(a.x + o + i, x[j]);
+        UNROLL(4) for (int k = 0; k < 4; k++) x[j][k] = as_u(as_f(x[j][k]) * s * as_f(w[j][k]));
+        st4(a.y + o + i, x[j]);
+    }
+}
+KERNEL(64) void k_vqkv(VQkvArgs a) {   // lanes = (every fourth head, 4 dimensions); group = patch
+    const int D = 64 * a.heads, j = TID & 15, t = a.first + GID;
+    const float * in = a.qkv + (size_t) GID * 3 * D;
+    for (int h = TID >> 4; h < a.heads; h += 4) {
+        const size_t row = (size_t) h * a.n + t;
+        v4u v = ld4(in + 2 * D + 64 * h + 4 * j), b = ld4(a.bias + 2 * D + 64 * h + 4 * j);
+        UNROLL(4) for (int i = 0; i < 4; i++) v[i] = as_u(as_f(v[i]) + as_f(b[i]));
+        st4(a.v + row * 64 + 4 * j, v);
+        const int p = j & 7;                      // the numbers 4p .. 4p+3 turn together with those 32 further on
+        const v4u r0 = ld4(a.rope + (size_t) t * 64 + 8 * p), r1 = ld4(a.rope + (size_t) t * 64 + 8 * p + 4);
+        const int s = j < 8 ? 0 : D;
+        const float f = j < 8 ? 0.125f : 1.0f;
+        const v4u x = ld4(in + s + 64 * h + 4 * p), y = ld4(in + s + 64 * h + 32 + 4 * p);
+        const v4u c = ld4(a.bias + s + 64 * h + 4 * p), d = ld4(a.bias + s + 64 * h + 32 + 4 * p);
+        float lo[4], hi[4];
+        UNROLL(4) for (int i = 0; i < 4; i++) {
+            const float co = as_f(i < 2 ? r0[2 * (i & 1)] : r1[2 * (i & 1)]), si = as_f(i < 2 ? r0[2 * (i & 1) + 1] : r1[2 * (i & 1) + 1]);
+            const float u = as_f(x[i]) + as_f(c[i]), w = as_f(y[i]) + as_f(d[i]);
+            lo[i] = (u * co - w * si) * f;
+            hi[i] = (w * co + u * si) * f;
+        }
+        uk * o = (j < 8 ? a.q : a.k) + row * 32 + 2 * p;
+        o[0] = pair(lo[0], lo[1]); o[1] = pair(lo[2], lo[3]);
+        o[16] = pair(hi[0], hi[1]); o[17] = pair(hi[2], hi[3]);
+    }
+}
+// Softmax in one pass: the sums are relative to the largest score so far and shrink when a larger one turns up.
+KERNEL(64) void k_vattn(VAttnArgs a) {   // 64 lanes = queries; group = (head, 64 queries)
+    const int nb = (a.n + 63) / 64, h = GID / nb, slot = GID % nb * 64 + TID, t = slot < a.n ? slot : a.n - 1;
+    const size_t base = (size_t) h * a.n;
+    uk q[32];
+    UNROLL(8) for (int i = 0; i < 8; i++) { const v4u u = ld4(a.q + (base + t) * 32 + 4 * i); UNROLL(4) for (int k = 0; k < 4; k++) q[4 * i + k] = u[k]; }
+    float acc[64], sum = 0, most = -1e30f;
+    UNROLL(64) for (int d = 0; d < 64; d++) acc[d] = 0;
+    for (int j = 0; j < a.n; j += 4) {
+        Wide key[4], val[4];
+        float s[4], top = -1e30f;
+        UNROLL(4) for (int b = 0; b < 4; b++) {
+            const size_t e = base + (j + b < a.n ? j + b : a.n - 1);
+            key[b] = Wide(a.k + e * 32, 32);
+            val[b] = Wide((const uk *) a.v + e * 64, 64);
+        }
+        UNROLL(4) for (int b = 0; b < 4; b++) {
+            float m = 0;
+            UNROLL(32) for (int i = 0; i < 32; i++) { const auto d = key[b][i]; m = DOT2(d, q[i], m); }
+            s[b] = j + b < a.n ? m : -1e30f;
+            top = fmax_(top, s[b]);
+        }
+        if (top > most) {
+            const float f = EXPF(most - top);
+            most = top;
+            sum *= f;
+            UNROLL(64) for (int d = 0; d < 64; d++) acc[d] *= f;
+        }
+        UNROLL(4) for (int b = 0; b < 4; b++) {
+            const float p = j + b < a.n ? EXPF(s[b] - most) : 0.0f;
+            sum += p;
+            UNROLL(64) for (int d = 0; d < 64; d++) acc[d] = fma_(as_f(val[b][d]), p, acc[d]);
+        }
+    }
+    if (slot >= a.n) return;
+    const float f = 1.0f / sum;
+    float * y = a.y + (size_t) t * 64 * a.heads + 64 * h;
+    UNROLL(16) for (int i = 0; i < 16; i++) {
+        v4u u;
+        UNROLL(4) for (int k = 0; k < 4; k++) u[k] = as_u(acc[4 * i + k] * f);
+        st4(y + 4 * i, u);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- dispatch
 // F(id, type, interleaved, kernel, args): one line per launchable kernel instance
 #define KIRA_FOR_DENSE(M)  M(VT_Q6_K) M(VT_Q8_0) M(VT_BF16) M(VT_F16) M(VT_F32)

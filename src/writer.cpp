@@ -33,7 +33,7 @@ void Guesser::add(int id) {
 int Guesser::guess(int * out, double * odds) const {
     if (at < 0) return 0;
     int k = 0;
-    for (; k < MOST && at + k < (int) text.size(); k++) { out[k] = text[(size_t) (at + k)]; odds[k] = odds_[kind(len + k)]; }
+    for (; k < MOST && at + k < (int) text.size() && text[(size_t) (at + k)] >= 0; k++) { out[k] = text[(size_t) (at + k)]; odds[k] = odds_[kind(len + k)]; }
     return k;
 }
 

@@ -30,6 +30,7 @@ struct HttpError { int code; std::string text; };
 
 struct Job {                                      // one request on its way through the engine
     std::vector<int> prompt;
+    std::vector<PicturePtr> pictures;             // those in the prompt: they must live until it is computed
     SampleOptions sample;
     int max_new = 0;
     std::atomic<bool> cancel{false};
@@ -234,7 +235,7 @@ struct Server {
         x.set("vram_gb", (double) e.experts().vram_bytes() / 1e9).set("ram_gb", (double) e.experts().ram_bytes() / 1e9);
         const Profile & p = e.prof;
         y.set("tokens", (i64) p.tokens).set("total_s", p.total).set("wait_for_routing_s", p.route_wait).set("experts_s", p.few).set("cpu_experts_s", s.t_cpu)
-         .set("disk_s", s.t_disk).set("engram_s", p.engram).set("gpu_launches", (i64) p.launches);
+         .set("disk_s", s.t_disk).set("vision_s", p.vision).set("engram_s", p.engram).set("gpu_launches", (i64) p.launches);
         Json r = Json::object();
         r.set("experts", x).set("time", y).set("context", e.ctx()).set("tokens_held", e.n_past());
         return r.dump();
@@ -330,7 +331,15 @@ struct Server {
             tools = q.get("tools");
             if (tools && (!tools->is(Json::ARR) || tools->a.empty())) tools = nullptr;
             if (tools && q.str("tool_choice") == "none") tools = nullptr;
-            j->prompt = chat_prompt(t, *ms, tools, co);
+            PictureTokens see;
+            if (o.pictures) see = [&](const Json & block) {
+                const PicturePtr p = o.pictures->add(picture_file(block, false));
+                j->pictures.push_back(p);
+                std::vector<int> v;
+                for (int i = 0; i < p->tokens(); i++) v.push_back(p->id(i));
+                return v;
+            };
+            j->prompt = chat_prompt(t, *ms, tools, co, see);
         } else {
             const Json * p = q.get("prompt");
             if (p && p->is(Json::ARR) && p->a.size() == 1 && p->a[0].is(Json::STR)) p = &p->a[0];

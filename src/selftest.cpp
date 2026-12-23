@@ -11,7 +11,7 @@
 #include <thread>
 #include <unistd.h>
 
-static const char * NAMES[KN_COUNT] = {"matvec", "gate_up", "down", "act", "hc_post", "hc_fin", "engram", "prep", "comp1", "comp2", "score", "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "embed"};
+static const char * NAMES[KN_COUNT] = {"matvec", "gate_up", "down", "act", "hc_post", "hc_fin", "engram", "prep", "comp1", "comp2", "score", "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "embed", "vnorm", "vqkv", "vattn"};
 static size_t args_size(KernelId k, int type, bool il) {
     size_t r = 0;
 #define GO(K, A) r = sizeof(A)
@@ -187,11 +187,26 @@ private:
     }
 };
 
-static std::vector<float> run_tiny(const std::string & file, std::function<std::unique_ptr<Gpu>()> open, const std::vector<int> & tok, const std::vector<int> & steps, double vram, double ram, int exact, std::string & note) {
+static PicturePtr test_picture(Pictures & all) {
+    const int w = 246, h = 170;                   // 18 x 13 patches: the last row of tokens is not full
+    std::vector<u8> rgb;
+    for (int i = 0; i < w * h * 3; i++) rgb.push_back((u8) ((i % (3 * w) / 9 * 13 + i / (3 * w) * 5 + (i * 7919 >> 7) % 40) & 255));
+    return all.add(w, h, rgb);
+}
+static std::vector<float> run_tiny(const std::string & file, std::function<std::unique_ptr<Gpu>()> open, const std::vector<int> & tok, const std::vector<int> & steps, double vram, double ram, int exact, std::string & note, std::vector<float> & seen) {
     EngineOptions o;
     o.model = file; o.ctx = 2048; o.ubatch = 256; o.verbose = false; o.open_gpu = std::move(open); o.io_threads = 6; o.exact = exact;
     o.store.vram_gb = vram; o.store.ram_gb = ram;
+    PictureRules rules;                           // a picture stands among the first tokens
+    rules.min_pixels = 0; rules.max_tokens = 64;
+    o.vision = file + ".mmproj"; o.pictures = std::make_shared<Pictures>(rules);
+    const PicturePtr pic = test_picture(*o.pictures);
     Engine e(o);
+    // The vision encoder is judged by itself.  Its attention rounds to fp16, always; so that the rest can be compared without
+    // any rounding, it goes on with the same made-up embeddings in all runs.
+    e.see(*pic);
+    seen = pic->rows;
+    for (size_t i = 0; i < pic->rows.size(); i++) pic->rows[i] = (float) ((i * 2654435761u >> 7) % 2001) / 1000 - 1;
     std::vector<float> all;
     const size_t V = (size_t) e.hp().n_vocab;
     auto put = [&](const float * l, int n) { all.insert(all.end(), l, l + (size_t) n * V); };
@@ -331,9 +346,17 @@ int selftest(int device, bool emulate, const std::string & part) {
     }
     const char * tmp = getenv("TMPDIR");
     const std::string file = strf("%s/kira-selftest-%d.gguf", tmp && *tmp ? tmp : "/tmp", (int) getpid());
-    struct Rm { std::string f; ~Rm() { unlink(f.c_str()); } } rm{file};
+    struct Rm { std::string f; ~Rm() { unlink(f.c_str()); } } rm{file}, rm2{file + ".mmproj"};
     std::vector<int> tok;
     for (int i = 0; i < 170; i++) tok.push_back((i * 7919 + i * i * 31) % 300 + 3);
+    {
+        PictureRules rules;
+        rules.min_pixels = 0; rules.max_tokens = 64;
+        Pictures all(rules);
+        const PicturePtr p = test_picture(all);
+        KIRA_ASSERT(p->tokens() + 12 <= 60);
+        for (int i = 0; i < p->tokens(); i++) tok[(size_t) (12 + i)] = p->id(i);
+    }
     const size_t V = 320;
     // The whole model, three ways.  Without any rounding the result does not depend on where the experts lie.  An input that is
     // rounded to fp16 may fall on the other side of the edge when it differs in the last bit; the random weights of the test
@@ -344,7 +367,8 @@ int selftest(int device, bool emulate, const std::string & part) {
     KStats st;
     std::string note;
     double med;
-    std::vector<float> ref[3];                    // by exactness, all by the CPU
+    std::vector<float> ref[3], eye;               // by exactness, all by the CPU; eye: embeddings of the picture
+    double blind = 0;                             // largest deviation of those in any run
     auto verdict = [&](const std::vector<float> & r, int exact, const char * what) {
         const double e = worst(ref[exact], r, V, med);
         const bool ok = med < limit[exact];
@@ -352,39 +376,56 @@ int selftest(int device, bool emulate, const std::string & part) {
         printf("  %s%s: typical deviation %.1e, largest %.1e  %-5s (%s)\n", what, way[exact], med, e, ok ? "ok" : "WRONG", note.c_str());
         fflush(stdout);
     };
-    auto fast = [&](const std::vector<int> & steps, double vram, double ram, int exact) { verdict(run_tiny(file, open, tok, steps, vram, ram, exact, note), exact, "at full speed"); };
+    auto fast = [&](const std::vector<int> & steps, double vram, double ram, int exact) {
+        std::vector<float> s;
+        const std::vector<float> r = run_tiny(file, open, tok, steps, vram, ram, exact, note, s);
+        blind = vmax(blind, worst(eye, s, eye.size(), med));
+        verdict(r, exact, "at full speed");
+    };
+    auto pictures = [&] {
+        const bool ok = blind < 1e-2;
+        bad += !ok;
+        printf("  the picture, all runs: largest deviation %.1e  %s\n", blind, ok ? "ok" : "WRONG");
+        blind = 0;
+    };
     auto checked = [&](const std::vector<int> & steps, double vram, double ram) {
         printf("  every kernel on the GPU and on the CPU with the same inputs; besides, the whole model on the CPU ...\n");
         fflush(stdout);
-        std::vector<float> chk;
+        std::vector<float> chk, s;
         std::exception_ptr err[2];
         std::vector<std::thread> alone;
         for (int i = 0; i < 2; i++) alone.emplace_back([&, i] {
             unpin_thread();
             std::string n;
-            try { ref[i + 1] = run_tiny(file, [] { return Gpu::open_emu(0); }, tok, steps, 1, 0, i + 1, n); } catch (...) { err[i] = std::current_exception(); }
+            std::vector<float> s;
+            try { ref[i + 1] = run_tiny(file, [] { return Gpu::open_emu(0); }, tok, steps, 1, 0, i + 1, n, s); if (i) eye.swap(s); } catch (...) { err[i] = std::current_exception(); }
         });
-        try { chk = run_tiny(file, [&] { return std::unique_ptr<Gpu>(new CheckGpu(open(), st)); }, tok, steps, vram, ram, 1, note); } catch (...) { for (auto & t : alone) t.join(); throw; }
+        try { chk = run_tiny(file, [&] { return std::unique_ptr<Gpu>(new CheckGpu(open(), st)); }, tok, steps, vram, ram, 1, note, s); } catch (...) { for (auto & t : alone) t.join(); throw; }
         for (auto & t : alone) t.join();
         for (auto & e : err) if (e) std::rethrow_exception(e);
         ref[0] = ref[1];
+        blind = worst(eye, s, eye.size(), med);
         verdict(chk, 1, "kernel by kernel");
     };
     if (wanted("small")) {
         printf("Small random model, all formats\n");
         write_tiny(file, 1, TINY_SMALL);
+        write_tiny_vision(file + ".mmproj", 1, TINY_SMALL);
         const std::vector<int> steps = {90, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 3, 2, 4, 1, 1, 1, 1, 1, 1, 30, 1, 1, 1, 1};
         checked(steps, 0.02, 1);
         for (int i = 0; i < 6; i++) fast(steps, i % 3 == 2 ? 1 : 0.02, i % 3 == 1 ? 0.03 : 1, i < 3 ? 2 : 1);
         fast(steps, 0.02, 1, 0);
+        pictures();
     }
     if (wanted("wide")) {
         printf("Random model with the matrix sizes of DeepSeek V4.1 Flash\n");
         write_tiny(file, 1, TINY_WIDE);
+        write_tiny_vision(file + ".mmproj", 1, TINY_WIDE);
         const std::vector<int> steps = {66, 1, 1, 1, 4, 3, 1, 1};
         checked(steps, 0.2, 0.5);
         for (int i = 0; i < 6; i++) fast(steps, i % 3 == 2 ? 0.6 : 0.2, i % 3 == 1 ? 0.12 : 0.5, i < 3 ? 2 : 1);
         fast(steps, 0.2, 0.5, 0);
+        pictures();
     }
     if (!st.empty()) printf("\n  %-10s %-8s %7s %12s %11s\n", "kernel", "type", "runs", "deviation", "differing");
     for (auto & k : st) {

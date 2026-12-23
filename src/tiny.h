@@ -8,3 +8,4 @@ enum TinyKind {
     TINY_WIDE_LONG,      // the same, 512 selected rows as in the real model, for tests with more than 512 tokens
 };
 void write_tiny(const std::string & path, unsigned long long seed, TinyKind kind = TINY_SMALL, bool f32 = false);      // f32: the same values unpacked
+void write_tiny_vision(const std::string & path, unsigned long long seed, TinyKind kind = TINY_SMALL);      // a vision encoder for it

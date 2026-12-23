@@ -3,6 +3,7 @@
 #pragma once
 #include "chat.h"
 #include "engine.h"
+#include "picture.h"
 #include "sampler.h"
 #include "tokenizer.h"
 #include <string>
@@ -13,6 +14,7 @@ struct ServerOptions {
     int port = 8081;
     ChatOptions chat;                             // when the request does not say
     SampleOptions sample;
+    std::shared_ptr<Pictures> pictures;           // null: text only
 };
 int reserve_address(const ServerOptions & o);     // a socket bound to host and port; for use before the model is loaded
 // Runs until SIGINT or SIGTERM.  Must be called by the thread that made the engine.

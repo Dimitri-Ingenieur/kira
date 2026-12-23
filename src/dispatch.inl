@@ -32,6 +32,9 @@ switch (k) {
     case KN_FILL:     GO((k_fill), FillArgs); break;
     case KN_ADD:      GO((k_add), AddArgs); break;
     case KN_EMBED:    GO((k_embed), EmbedArgs); break;
+    case KN_VNORM:    GO((k_vnorm), VNormArgs); break;
+    case KN_VQKV:     GO((k_vqkv), VQkvArgs); break;
+    case KN_VATTN:    GO((k_vattn), VAttnArgs); break;
     default: bad = true;
 }
 KIRA_CHECK(!bad, "no GPU kernel %d for type %d", (int) k, type);

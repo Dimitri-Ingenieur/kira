@@ -11,6 +11,7 @@
 ROCM    ?= /opt/rocm
 HIPCXX  ?= $(ROCM)/llvm/bin/clang++
 CXX     ?= g++
+CC      ?= cc
 ARCH    ?= native
 OPT     ?= -O2 -g
 
@@ -28,8 +29,8 @@ endif
 FLAGS   := -std=c++17 -Wall -Wextra $(OPT) -march=$(ARCH)
 LIBS    := -lpthread -ldl
 SRC     := $(filter-out src/gpu_hip.cpp src/gpu_cuda.cpp src/gpu_cuda_kernels.cpp,$(wildcard src/*.cpp))
-OBJ     := $(SRC:src/%.cpp=build/%.o)
-EMU     := $(SRC:src/%.cpp=build/emu/%.o)
+OBJ     := $(SRC:src/%.cpp=build/%.o) build/wuffs.o
+EMU     := $(SRC:src/%.cpp=build/emu/%.o) build/wuffs.o
 WITH    :=
 ifneq ($(GPU),none)
 WITH    += -DKIRA_HIP
@@ -63,6 +64,8 @@ build/gpu_cuda.o: src/gpu_cuda.cpp build/kernels.ptx build/config
 build/cpu_kernels.o build/emu/cpu_kernels.o: FLAGS += -O3
 build/%.o: src/%.cpp build/config
 	$(CXX) $(FLAGS) $(WITH) -MMD -MP -c $< -o $@
+build/wuffs.o: third_party/wuffs/config.c third_party/wuffs/wuffs-v0.4.c build/config
+	$(CC) -O2 -w -c $< -o $@
 emu: kira-emu
 kira-emu: $(EMU)
 	$(CXX) -o $@ $^ -lpthread -ldl
@@ -70,7 +73,7 @@ build/emu/%.o: src/%.cpp build/config
 	$(CXX) $(FLAGS) -MMD -MP -c $< -o $@
 
 # ---- tests
-TESTS   := t_cpu t_quant t_moe t_chat
+TESTS   := t_cpu t_quant t_moe t_chat t_picture
 build/tests/%: tests/%.cpp $(filter-out build/emu/main.o,$(EMU)) build/config
 	@mkdir -p build/tests
 	$(CXX) $(FLAGS) -o $@ $< $(filter-out build/emu/main.o,$(EMU)) -lpthread -ldl
@@ -81,6 +84,7 @@ check: $(TESTS:%=build/tests/%) build/tests/mkwide
 	build/tests/t_quant build/tests/small.gguf build/tests/small-f32.gguf
 	build/tests/t_moe build/tests/small.gguf
 	build/tests/t_chat build/tests/small.gguf parse
+	build/tests/t_picture build/tests/small.gguf
 
 # changes when the settings do, so that nothing stays behind that was built with others
 CONFIG  := $(FLAGS) $(WITH) | $(GPU) $(HIPEXTRA) | $(CUDA) $(CUDAARCH) | $(CXX) $(HIPCXX) $(CUDACXX)

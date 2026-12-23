@@ -48,7 +48,15 @@ Engine::Engine(const EngineOptions & o) : opt(o) {
     att_n = vmin(ub, 512);
     ring_n = (int) round_up((size_t) (ub + h.win), 256);
     const size_t D = (size_t) h.D, U = (size_t) ub, A = (size_t) att_n, Q = (size_t) (h.n_head * h.n_kv);
-    X = dev<float>(U * 4 * D);
+    if (!o.vision.empty()) {
+        KIRA_ASSERT(o.pictures);
+        t0 = now_s();
+        vis.reset(new Vision(o.vision, *pool));
+        KIRA_CHECK(vis->D_out == h.D, "the vision file belongs to another model: its embeddings have %d dimensions, not %d", vis->D_out, h.D);
+        if (o.verbose) KIRA_LOG("vision encoder: %.2f GB in RAM (%.1f s)", (double) vis->bytes() / 1e9, now_s() - t0);
+    }
+    work_n = vmax(U * 4 * D * 4, vis ? vis->work(o.pictures->rules) : 0);
+    X = dev<float>(work_n / 4);
     cur = dev<float>(U * D); att = dev<float>(U * D); sh = dev<float>(U * D); moe = dev<float>(U * D); moe_c = dev<float>(U * D);
     part = dev<float>(U * 80 * 25);
     mixA = dev<float>(U * KIRA_MIX); mixF = dev<float>(U * KIRA_MIX);
@@ -346,9 +354,11 @@ void Engine::attention(int il, int a, int b, int n) {
 // ---------------------------------------------------------------------------------------------------- routing
 void Engine::route(int il, int first, int n) {    // router logits in h_route -> experts and weights
     const HParams & h = hp();
-    const float * bias = model->layer[(size_t) il].bias.data();
+    const LayerWeights & l = model->layer[(size_t) il];
+    const int * tok = hist.data() + hist.size() - (size_t) (first + n) + first;      // the batch ends where the text ends
     const int E = h.n_expert, U = h.n_used;
     auto one = [&](int t) {
+        const float * bias = (tok[t] < 0 && !l.bias_vl.empty() ? l.bias_vl : l.bias).data();
         const float * z = h_route + (size_t) (first + t) * (size_t) E;
         float pr[1024], sc[1024];
         KIRA_ASSERT(E <= 1024);
@@ -387,7 +397,7 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
         engram->start(t.data(), pos0, n);
     }
     rope_tables(pos0, n);
-    model->embed(&hist[(size_t) pos0], n, h_emb);
+    embed(pos0, n);
     EmbedArgs em = {h_emb, X, h.D};
     if (!small) { gpu->copy(Q_MAIN, cur, h_emb, (size_t) n * D * 4); em.e = cur; }
     gpu->run(KN_EMBED, (u32) n, 1024, em);
@@ -403,6 +413,8 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
             const int e = h.e_index[(size_t) il], cols = engram->cols() * h.e_dim;
             for (int c = a; c < n; c += 256) {
                 const int m = vmin(256, n - c);
+                const int * tok = &hist[(size_t) (pos0 + c)];
+                if (std::all_of(tok, tok + m, [](int id) { return id < 0; })) continue;       // pictures get nothing from the tables
                 const double t0 = now_s();
                 float * hx = h_eng + (size_t) (e & 1) * 256 * (size_t) cols;
                 if (c > a) gpu->finish(Q_MAIN);   // the staging buffer may still be read
@@ -410,8 +422,12 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
                 prof.engram += now_s() - t0;
                 gpu->copy(Q_MAIN, eng_x, hx, (size_t) m * (size_t) cols * 4);
                 mul(l.engram, eng_x, cols, eng_y, 5 * h.D, m);
-                EngramArgs g = {X + (size_t) c * 4 * D, eng_y, l.engram_gate, h.D, h.eps};
-                gpu->run(KN_ENGRAM, (u32) m, 1024, g);
+                for (int i = 0, k; i < m; i = k) {
+                    for (k = i; k < m && (tok[k] < 0) == (tok[i] < 0); k++) {}
+                    if (tok[i] < 0) continue;
+                    EngramArgs g = {X + (size_t) (c + i) * 4 * D, eng_y + (size_t) i * 5 * D, l.engram_gate, h.D, h.eps};
+                    gpu->run(KN_ENGRAM, (u32) (k - i), 1024, g);
+                }
             }
             hcpost(a, n - a, nullptr, nullptr, nullptr, nullptr, &l.hc_attn);
         }
@@ -500,6 +516,48 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
     ring_lo = vmax(ring_lo, ring_hi - ring_n);
 }
 
+void Engine::embed(int pos0, int n) {
+    const size_t D = (size_t) hp().D;
+    PicturePtr p;
+    for (int i = 0, k; i < n; i = k) {
+        const int * tok = &hist[(size_t) pos0];
+        for (k = i + 1; k < n && tok[i] >= 0 && tok[k] >= 0; k++) {}
+        if (tok[i] >= 0) { model->embed(tok + i, k - i, h_emb + (size_t) i * D); continue; }
+        if (!p || p->serial != Picture::serial_of(tok[i])) p = opt.pictures->find(Picture::serial_of(tok[i]));
+        KIRA_ASSERT(p && !p->rows.empty());
+        memcpy(h_emb + (size_t) i * D, &p->rows[(size_t) Picture::index_of(tok[i]) * D], D * 4);
+    }
+}
+// Makes sure that the embeddings of all pictures in these tokens are there.
+bool Engine::look(const int * tok, int n, const std::function<bool()> & go_on) {
+    std::vector<PicturePtr> need;
+    for (int i = 0; i < n; i++) if (tok[i] < 0) {
+        const int s = Picture::serial_of(tok[i]);
+        if (!need.empty() && need.back()->serial == s) continue;
+        KIRA_CHECK(vis, "the text holds a picture, but there is no vision encoder");
+        PicturePtr p = opt.pictures->find(s);
+        KIRA_CHECK(p && Picture::index_of(tok[i]) < p->tokens(), "a picture of the text is no longer there");
+        need.push_back(p);
+    }
+    if (need.empty()) return true;
+    const size_t most = (size_t) 256 << 20;       // of embeddings that wait for the same picture to come again
+    size_t sum = 0;
+    for (const PicturePtr & p : seen) sum += p->rows.size() * 4;
+    while (sum > most) {
+        sum -= seen.front()->rows.size() * 4;
+        seen.front()->rows = std::vector<float>();
+        seen.pop_front();
+    }
+    for (const PicturePtr & p : need) if (p->rows.empty()) {
+        if (!go_on()) return false;
+        const double t0 = now_s();
+        see(*p);
+        seen.push_back(p);
+        prof.vision += now_s() - t0;
+    }
+    return true;
+}
+
 const float * Engine::eval(const int * tok, int n, bool all) {
     KIRA_CHECK(n > 0, "nothing to evaluate");
     KIRA_CHECK((int) hist.size() + n <= n_ctx, "the context of %d tokens is full (raise --ctx)", n_ctx);
@@ -516,6 +574,7 @@ const float * Engine::eval(const int * tok, int n, bool all) {
     for (int i = 0; i < n;) {
         const int room = ring_n - (start + i) % ring_n;                  // state rows of a batch must not wrap around
         const int m = vmin(vmin(n - i, batch ? ub : 4), room);
+        if (!look(tok + i, m, [&] { return !on_progress || on_progress(i, n); })) return nullptr;
         hist.insert(hist.end(), tok + i, tok + i + m);
         forward(m, end, all);
         if (all && m < n) keep.insert(keep.end(), h_logits, h_logits + (size_t) m * (size_t) h.n_vocab);

@@ -5,6 +5,7 @@ single graphics card. The model is far larger than the memory of such a card, so
 llama.cpp, no PyTorch: C++17 with its own kernels for the CPU and for AMD and NVIDIA cards.
 
 - OpenAI-compatible server with streaming, tool calls and reasoning, plus a chat in the terminal
+- questions about pictures, with the vision encoder of the model (`mmproj` file)
 - experts are spread over VRAM, RAM and SSD and move by how often they are used
 - GPU, CPU cores and SSD work at the same time
 - where the text repeats itself, such as code that is being edited, several tokens are computed in one pass
@@ -53,6 +54,7 @@ M=/path/to/model        # the directory with the .gguf parts, or the one above i
 ./kira serve $M         # OpenAI API on http://127.0.0.1:8081/v1
 ./kira chat  $M         # in the terminal
 ./kira run   $M -p "Hello"
+./kira run   $M -p "What does it say?" --image photo.jpg
 ./kira bench $M         # speed, and where the time goes
 ./kira info  $M         # what is in the file
 ```
@@ -60,6 +62,25 @@ M=/path/to/model        # the directory with the .gguf parts, or the one above i
 By default the engine takes the free VRAM and RAM except for 0.7 GB and 8 GB, so close other large programs first. The
 server listens on this machine only; with `--host 0.0.0.0` others can reach it, and then it should have an `--api-key`.
 Connections are not encrypted.
+
+### Pictures
+
+The vision encoder is a file of its own, `mmproj-F16.gguf` (or BF16, F32) from the same place as the model. If it lies beside
+the model or one directory above, kira finds it by itself; `--mmproj FILE` names another one and `--no-mmproj` leaves it out.
+It takes 1 GB of RAM and no VRAM of the experts.
+
+Requests carry pictures in the format of OpenAI, as `data:` URL with base64. Addresses are not fetched:
+
+```json
+{"messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}},
+  {"type": "text", "text": "What is in this picture?"}]}]}
+```
+
+`kira run` takes `--image FILE`, and in `kira chat` the line `/image FILE` shows a picture before the next question. JPEG,
+PNG, GIF (the first image) and BMP can be read, up to 64 million pixels. A picture becomes about 170 to 1024 tokens; larger ones are
+scaled down. On the MI50 a photo of 640 x 488 pixels takes the encoder 0.7 s and the largest size 3 s, only the first time
+that it occurs.
 
 ### API
 
@@ -113,6 +134,8 @@ statistics, at the very first start, it was 8 tokens/s.
 |---|---|
 | Logits of the real model against llama.cpp, 1023 positions | the same most likely token in 986; perplexity 4.865 against 4.887. Neither is exact, both round the inputs of the experts to 8 bits on the CPU |
 | Tokenizer against llama.cpp | 7203 texts with 237,359 tokens, no difference |
+| Vision encoder against DeepSeek's `inference/vision.py` in PyTorch, two pictures | embeddings differ by 0.1 % (median) and 2.4 % at most, cosine at least 0.9997 |
+| Scaling of pictures against Pillow | the same bytes (`tests/t_picture.cpp`) |
 | GPU kernels | `kira selftest`: every kernel against the same kernel on the CPU |
 | Pruned prompts, checkpoints, prompt reuse, stopped prompts | `tests/t_state.cpp`: the logits of the plain evaluation |
 | Guessed tokens | `tests/t_writer.cpp`: the logits of the plain evaluation |
@@ -131,6 +154,9 @@ statistics, at the very first start, it was 8 tokens/s.
 - **Engram** (tables on the SSD) is read while the GPU is already computing.
 - **Conversations** continue from the last position they share with an earlier prompt; a few of them stay in RAM while others
   are being answered.
+- **Pictures:** the weights of the vision encoder wait in RAM and go to the GPU a layer at a time, into memory that the
+  language model uses only during its own passes. In the text, the positions of a picture carry numbers that belong to its
+  content, so a conversation with pictures is recognised and continued like any other.
 - **Guesses:** when the last tokens occurred before, the up to three tokens that followed them are computed along with the
   next one. The sampler picks every token from the model's own logits and wrong guesses are taken back, so the answers stay
   the model's. The engine keeps score and guesses only where that saves time.
@@ -146,7 +172,7 @@ statistics, at the very first start, it was 8 tokens/s.
 
 ## Not included
 
-Speculative decoding with a draft model, images, several requests at once, enforced JSON, other models.
+Speculative decoding with a draft model, several requests at once, enforced JSON, other models.
 
 ## Source files
 
@@ -154,6 +180,7 @@ Speculative decoding with a draft model, images, several requests at once, enfor
 |---|---|
 | `src/engine.*`, `src/model.*` | forward pass, dense weights, Engram |
 | `src/experts.*`, `src/iopool.h` | placement and movement of the experts |
+| `src/vision.*`, `src/picture.*` | vision encoder; reading and scaling of pictures |
 | `src/writer.*`, `src/sampler.*` | writing the answer, guesses |
 | `src/cpu_kernels.*`, `src/simd.h`, `src/cpu_moe.*`, `src/pool.*` | CPU part |
 | `src/kernels.inl`, `src/kernel_args.h`, `src/dispatch.inl` | GPU kernels |
@@ -161,12 +188,13 @@ Speculative decoding with a draft model, images, several requests at once, enfor
 | `src/gguf.*`, `src/quant.*`, `src/layout.h` | files and weight formats |
 | `src/tokenizer.*`, `src/chat.*`, `src/server.*`, `src/json.*`, `src/main.cpp` | text, API, command line |
 | `src/selftest.*`, `src/tiny.*`, `tests/` | checks; `tests/oracle.cpp` and `tests/t_tok.cpp` need llama.cpp for comparison |
+| `third_party/wuffs/` | decoders for JPEG, PNG, GIF and BMP |
 
 ## License
 
-[Apache License 2.0](LICENSE). Parts come from other projects under their own licenses (MIT and Unicode-3.0): the
-codebooks of the IQ formats from ggml, the wording of the prompt format from DeepSeek and the character classes from the
-Unicode Character Database. [NOTICE](NOTICE) lists them. The model itself is not part of this project and has its own
-license.
+[Apache License 2.0](LICENSE). Parts come from other projects under their own licenses (Apache 2.0, MIT and Unicode-3.0):
+the codebooks of the IQ formats from ggml, the image decoders from Wuffs, the wording of the prompt format from DeepSeek and
+the character classes from the Unicode Character Database. [NOTICE](NOTICE) lists them. The model itself is not part of this
+project and has its own license.
 
 This project is not affiliated with DeepSeek, AMD or NVIDIA.

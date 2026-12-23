@@ -2,7 +2,9 @@
 #include "tiny.h"
 #include "gguf.h"
 #include "quant.h"
+#include <algorithm>
 #include <cmath>
+#include <functional>
 #include <unistd.h>
 #include <vector>
 
@@ -151,6 +153,8 @@ static void make(Out & o, unsigned long long seed, TinyKind kind, bool f32) {
             std::vector<u8> d = rnd({NEXP}, VT_F32, .1);
             for (int e = FILLED; e < NEXP; e++) { const float v = -100; memcpy(&d[(size_t) e * 4], &v, 4); }      // never chosen
             o.tensor(p + "exp_probs_b.bias", {NEXP}, VT_F32, d, (u64) NEXP * 4);
+            for (int e = 0; e < FILLED / 2; e++) std::swap_ranges(&d[(size_t) e * 4], &d[(size_t) e * 4] + 4, &d[(size_t) (FILLED - 1 - e) * 4]);
+            o.tensor(p + "exp_probs_b_vl.bias", {NEXP}, VT_F32, d, (u64) NEXP * 4);
         }
         put(p + "ffn_norm.weight", {D}, VT_F32, 1);
         put_exp(p + "ffn_gate_exps.weight", NFF, D, xt, 2 * pow(D, -.5));
@@ -199,16 +203,52 @@ static void make(Out & o, unsigned long long seed, TinyKind kind, bool f32) {
     o.s("tokenizer.ggml.model", "gpt2"); o.s("tokenizer.ggml.pre", "deepseek-v3"); o.strs("tokenizer.ggml.tokens", tok); o.arr("tokenizer.ggml.token_type", 5, kinds);
     o.strs("tokenizer.ggml.merges", merges); o.u("tokenizer.ggml.bos_token_id", 0); o.u("tokenizer.ggml.eos_token_id", 1); o.u("tokenizer.ggml.padding_token_id", 2);
 }
-void write_tiny(const std::string & path, unsigned long long seed, TinyKind kind, bool f32) {
+static void make_vision(Out & o, unsigned long long seed, TinyKind kind) {
+    Rng g{seed * 0x9e3779b97f4a7c15ull + 77};
+    const bool big = kind != TINY_SMALL;
+    const int D = big ? 1024 : 256, FF = big ? 2816 : 512, NL = big ? 1 : 3, OUT = big ? 5120 : 768;
+    o.s("general.architecture", "clip"); o.s("clip.projector_type", "deepseek41v");
+    const std::string C = "clip.vision.";
+    o.u(C + "patch_size", 14); o.u(C + "projector.scale_factor", 3); o.u(C + "image_min_pixels", 0); o.u(C + "embedding_length", (u32) D);
+    o.u(C + "attention.head_count", (u32) (D / 64)); o.u(C + "feed_forward_length", (u32) FF); o.u(C + "block_count", (u32) NL); o.u(C + "projection_dim", (u32) OUT);
+    o.f(C + "attention.layer_norm_epsilon", 1e-6f);
+    auto put = [&](const std::string & name, const std::vector<i64> & shape, int type, double scale, double mean = 0) {
+        i64 n = 1;
+        for (i64 x : shape) n *= x;
+        std::vector<u8> d;
+        for (i64 i = 0; i < n; i++) {
+            const float f = (float) (mean + scale * g.normal());
+            const u16 h = f32_to_f16(f);
+            d.insert(d.end(), type == VT_F16 ? (const u8 *) &h : (const u8 *) &f, (type == VT_F16 ? (const u8 *) &h : (const u8 *) &f) + (type == VT_F16 ? 2 : 4));
+        }
+        o.tensor(name, shape, type, d, d.size());
+    };
+    put("v.patch_embd.weight", {D, 3, 14, 14}, VT_F16, 0.05); put("v.patch_embd.bias", {D}, VT_F32, 0.1);
+    for (int il = 0; il < NL; il++) {
+        const std::string b = strf("v.blk.%d.", il);
+        const int ty = il == 1 ? VT_F32 : VT_F16;
+        put(b + "ln1.weight", {D}, VT_F32, 0.2, 1); put(b + "ln2.weight", {D}, VT_F32, 0.2, 1);
+        put(b + "attn_qkv.weight", {3 * D, D}, ty, 1.5 * pow(D, -.5)); put(b + "attn_qkv.bias", {3 * D}, VT_F32, 0.1);
+        put(b + "attn_out.weight", {D, D}, ty, pow(D, -.5)); put(b + "attn_out.bias", {D}, VT_F32, 0.1);
+        put(b + "ffn_gate.weight", {FF, D}, ty, pow(D, -.5)); put(b + "ffn_up.weight", {FF, D}, ty, pow(D, -.5)); put(b + "ffn_down.weight", {D, FF}, ty, pow(FF, -.5));
+    }
+    put("v.post_ln.weight", {D}, VT_F32, 0.2, 1);
+    put("mm.1.weight", {OUT, 9 * D}, VT_F16, pow(9 * D, -.5)); put("mm.1.bias", {OUT}, VT_F32, 0.1);
+    put("mm.2.weight", {OUT, OUT}, VT_F16, pow(OUT, -.5)); put("mm.2.bias", {OUT}, VT_F32, 0.1);
+    for (const char * n : {"v.token_embd.img_start", "v.token_embd.img_end", "v.image_newline"}) put(n, {OUT}, VT_F32, 1);
+}
+static void write_out(const std::string & path, const std::function<void(Out &)> & fill) {
     Out dry, o;
-    make(dry, seed, kind, f32);
+    fill(dry);
     o.base = dry.head().size();
     o.f_ = fopen(path.c_str(), "wb");
     KIRA_CHECK(o.f_, "cannot write %s", path.c_str());
-    make(o, seed, kind, f32);
+    fill(o);
     const std::string h = o.head();
     bool ok = o.ok && h.size() == o.base && !fseeko(o.f_, 0, SEEK_SET) && fwrite(h.data(), 1, h.size(), o.f_) == h.size() && !fflush(o.f_) &&
               !ftruncate(fileno(o.f_), (off_t) (o.base + o.off));
     ok = fclose(o.f_) == 0 && ok;
     KIRA_CHECK(ok, "cannot write %s (disk full?)", path.c_str());
 }
+void write_tiny(const std::string & path, unsigned long long seed, TinyKind kind, bool f32) { write_out(path, [&](Out & o) { make(o, seed, kind, f32); }); }
+void write_tiny_vision(const std::string & path, unsigned long long seed, TinyKind kind) { write_out(path, [&](Out & o) { make_vision(o, seed, kind); }); }

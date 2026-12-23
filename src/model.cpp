@@ -225,6 +225,11 @@ Model::Model(Gguf & g_, Gpu & gpu_, Pool & pool_) : g(g_), gpu(gpu_), pool(pool_
         KIRA_CHECK(b.ne[0] == h.n_expert && b.type == VT_F32, "unexpected routing bias in layer %d", il);
         l.bias.resize((size_t) h.n_expert);
         g.read(b, 0, b.bytes, l.bias.data());
+        if (const GgufTensor * v = g.find(p + "exp_probs_b_vl.bias")) {
+            KIRA_CHECK(v->ne[0] == h.n_expert && v->type == VT_F32, "unexpected routing bias for pictures in layer %d", il);
+            l.bias_vl.resize((size_t) h.n_expert);
+            g.read(*v, 0, v->bytes, l.bias_vl.data());
+        }
     }
     gpu.release_host(staging);
     staging = nullptr;
@@ -299,13 +304,15 @@ void Engram::start(const int * hist, i64 pos0, int n) {
             }
         }
     }
+    size_t none = 0;
     for (u32 i = 0; i < ids.size(); i++) {
+        if (hist[ng - 1 + (int) (i / (size_t) n_cols) % n] < 0) { memset(&rows[i * row_bytes], 0, row_bytes); none++; continue; }
         const u32 s = ec_slot(ids[i]);
         if (tag[s] == ids[i]) memcpy(&rows[i * row_bytes], &cache[s * row_bytes], row_bytes);
         else miss.push_back(i);
     }
     rows_read += miss.size();
-    rows_cached += ids.size() - miss.size();
+    rows_cached += ids.size() - miss.size() - none;
     // the rows of the first module are needed first: they are queued last, because urgent jobs overtake
     const size_t mod = (size_t) n * (size_t) n_cols;
     size_t end = miss.size();

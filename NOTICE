@@ -15,3 +15,7 @@ DeepSeek-V4.1-Flash (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
 Unicode Character Database (https://www.unicode.org/ucd/)
   Copyright (c) 1991-2026 Unicode, Inc., Unicode License v3, see LICENSES/Unicode-3.0.txt
   Used for: the character classes in src/unicode_tables.h
+
+Wuffs (https://github.com/google/wuffs)
+  Copyright 2017 The Wuffs Authors, Apache License 2.0, see third_party/wuffs/LICENSE
+  Used for: the image decoders in third_party/wuffs; a copy without unused modules, as shipped by llama.cpp

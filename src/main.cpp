@@ -20,7 +20,7 @@ static const char * USAGE =
 "\n"
 "  serve MODEL            HTTP server with OpenAI's API (default)\n"
 "  chat MODEL             conversation in the terminal\n"
-"  run MODEL -p TEXT      one answer\n"
+"  run MODEL -p TEXT      one answer; with --image FILE about a picture\n"
 "  bench MODEL            measures prompt and answer speed and shows where the time goes\n"
 "  selftest [PART]        compares every GPU kernel with the CPU on this machine, needs no model;\n"
 "                         PART small, wide or speed runs a third of it (the first two may run at the same time)\n"
@@ -36,6 +36,8 @@ static const char * USAGE =
 "  --io-threads N         threads that read from the SSD (24)\n"
 "  --usage FILE           where the statistics of the experts are kept (~/.cache/kira/...)\n"
 "  --device N             graphics card (0); the cards of AMD count first, then those of NVIDIA\n"
+"  --mmproj FILE          the vision encoder, for questions about pictures (mmproj*.gguf beside the model or one\n"
+"                         directory above is found by itself; --no-mmproj leaves it out)\n"
 "  --no-guess             compute one token at a time, even where the text repeats itself\n"
 "  --no-swap, --no-stream keep experts where they are / do not send RAM experts to the GPU\n"
 "  --host A, --port N     address of the server (127.0.0.1, 8081)\n"
@@ -46,6 +48,7 @@ static const char * USAGE =
 "  --effort N             reasoning effort 1..100 or low, high, max (75)\n"
 "  --temp X --top-p X --top-k N --min-p X --seed N     sampling defaults (1, 1, off, off, random)\n"
 "  -p TEXT, -f FILE       text for run and bench\n"
+"  --image FILE           picture for run (JPEG, PNG, GIF, BMP); may be given several times\n"
 "  -n N                   tokens to generate (run: until the end, bench: 128)\n"
 "  --emulate              run the GPU kernels on the CPU (very slow, for tests)\n";
 
@@ -90,6 +93,30 @@ static std::string find_model(const std::string & path) {
         KIRA_FAIL("several models in %s, please name one:%s", path.c_str(), l.c_str());
     }
     return v[0];
+}
+// A vision file beside the model or one directory above, F16 first; empty if there is none that fits
+static std::string find_vision(const std::string & model) {
+    const size_t s = model.rfind('/');
+    std::string dir = s == std::string::npos ? "." : model.substr(0, s);
+    for (int up = 0; up < 2; up++, dir += "/..") {
+        std::vector<std::string> v;
+        if (DIR * d = opendir(dir.c_str())) {
+            while (dirent * e = readdir(d)) {
+                const std::string n = e->d_name;
+                if (n.size() > 11 && n.compare(0, 6, "mmproj") == 0 && n.compare(n.size() - 5, 5, ".gguf") == 0) v.push_back(n);
+            }
+            closedir(d);
+        }
+        std::sort(v.begin(), v.end(), [](const std::string & a, const std::string & b) {
+            const bool x = a.find("-F16") != std::string::npos, y = b.find("-F16") != std::string::npos;
+            return x != y ? x : a < b;
+        });
+        for (auto & n : v) {
+            try { (void) Vision::read_rules(Gguf(dir + "/" + n)); return dir + "/" + n; }
+            catch (const std::exception & e) { KIRA_LOG("%s is not used: %s", n.c_str(), e.what()); }
+        }
+    }
+    return "";
 }
 static std::string model_name(const std::string & file) {
     std::string n = file.substr(file.rfind('/') == std::string::npos ? 0 : file.rfind('/') + 1);
@@ -165,9 +192,32 @@ static Answer answer(Engine & e, const Tokenizer & t, const std::vector<int> & p
     return r;
 }
 
-static int chat(Engine & e, const Tokenizer & t, ChatOptions co, const SampleOptions & so) {
+static PictureTokens from_files(const std::shared_ptr<Pictures> & all, std::vector<PicturePtr> & held) {      // null without a vision file
+    if (!all) return {};
+    return [all, &held](const Json & block) {
+        const PicturePtr p = all->add(picture_file(block, true));
+        held.push_back(p);
+        std::vector<int> v;
+        for (int i = 0; i < p->tokens(); i++) v.push_back(p->id(i));
+        return v;
+    };
+}
+static Json question(const std::string & text, const std::vector<std::string> & files) {       // the pictures come first
+    Json m = Json::object(), l = Json::array();
+    m.set("role", "user");
+    if (files.empty()) { m.set("content", text); return m; }
+    for (auto & f : files) { Json b = Json::object(); b.set("type", "image_url").set("image_url", f); l.add(b); }
+    Json b = Json::object();
+    b.set("type", "text").set("text", text);
+    l.add(b);
+    m.set("content", l);
+    return m;
+}
+
+static int chat(Engine & e, const Tokenizer & t, ChatOptions co, const SampleOptions & so, const std::shared_ptr<Pictures> & pictures) {
     Json ms = Json::array();
-    printf("/clear starts over, /think and /nothink switch the reasoning, /effort N sets its depth, /quit ends.\n");
+    std::vector<std::string> files;               // pictures for the next question
+    printf("/clear starts over, /think and /nothink switch the reasoning, /effort N sets its depth, %s/quit ends.\n", pictures ? "/image FILE shows a picture, " : "");
     for (std::string line; !g_signal.load();) {
         printf("\n> ");
         fflush(stdout);
@@ -175,17 +225,32 @@ static int chat(Engine & e, const Tokenizer & t, ChatOptions co, const SampleOpt
         while (!line.empty() && line.back() == '\\') { line.back() = '\n'; std::string more; printf("  "); fflush(stdout); if (!std::getline(std::cin, more)) break; line += more; }
         if (line.find_first_not_of(" \t\n") == std::string::npos) continue;
         if (line == "/quit" || line == "/exit") break;
-        if (line == "/clear") { ms = Json::array(); continue; }
+        if (line == "/clear") { ms = Json::array(); files.clear(); continue; }
         if (line == "/think" || line == "/nothink") { co.think = line == "/think"; continue; }
+        if (line.compare(0, 7, "/image ") == 0) {
+            std::string f = line.substr(7);
+            while (!f.empty() && f.back() == ' ') f.pop_back();
+            if (!pictures) { printf("(this needs the vision file, see --mmproj)\n"); continue; }
+            try {
+                Json b = Json::object();
+                b.set("type", "image_url").set("image_url", f);
+                const PicturePtr p = pictures->add(picture_file(b, true));
+                files.push_back(f);
+                printf("(%d tokens; now the question)\n", p->tokens());
+            } catch (const std::exception & x) { printf("(%s)\n", x.what()); }
+            continue;
+        }
         if (line.compare(0, 8, "/effort ") == 0) {
             const int f = effort_of(line.substr(8));
             if (f) { co.effort = f; co.think = true; } else printf("(1..100, low, high or max)\n");
             continue;
         }
-        Json m = Json::object();
-        m.set("role", "user").set("content", line);
-        ms.add(m);
-        const std::vector<int> p = chat_prompt(t, ms, nullptr, co);
+        ms.add(question(line, files));
+        files.clear();
+        std::vector<PicturePtr> held;
+        std::vector<int> p;
+        try { p = chat_prompt(t, ms, nullptr, co, from_files(pictures, held)); }
+        catch (const std::exception & x) { ms.a.pop_back(); printf("(%s)\n", x.what()); continue; }
         if ((int) p.size() >= e.ctx()) {
             ms.a.pop_back();
             printf("(this would be %zu tokens, the context has %d: /clear starts over, --ctx makes it larger)\n", p.size(), e.ctx());
@@ -310,6 +375,8 @@ int main(int argc, char ** argv) {
         eo.ubatch = 4096;
         ServerOptions so;
         std::string cmd, model, text, usage;
+        std::vector<std::string> images;
+        bool see = true;
         int gen = -1;
         bool have_text = false;
         for (int i = 1; i < argc; i++) {
@@ -327,6 +394,9 @@ int main(int argc, char ** argv) {
             else if (a == "--io-threads") eo.io_threads = (int) num();
             else if (a == "--usage") usage = val();
             else if (a == "--device") eo.device = (int) num();
+            else if (a == "--mmproj") { eo.vision = val(); see = true; }
+            else if (a == "--no-mmproj") see = false;
+            else if (a == "--image") images.push_back(val());
             else if (a == "--no-guess") so.guess = g_guess = false;
             else if (a == "--no-swap") eo.store.swap = false;
             else if (a == "--no-stream") eo.store.stream = false;
@@ -366,12 +436,17 @@ int main(int argc, char ** argv) {
         const Gguf meta(model);
         KIRA_CHECK(meta.arch == "deepseek41", "this engine runs DeepSeek V4.1 (deepseek41), but the file holds a model of the kind '%s'", meta.arch.c_str());
         const Tokenizer t(meta);                  // what can go wrong should do so now and not after minutes of loading
+        if (!see) eo.vision.clear();
+        else if (eo.vision.empty() && cmd != "bench") eo.vision = find_vision(model);
+        if (!eo.vision.empty()) so.pictures = eo.pictures = std::make_shared<Pictures>(Vision::read_rules(Gguf(eo.vision)));
+        KIRA_CHECK(images.empty() || cmd == "run", "--image belongs to run; in a chat, /image FILE shows a picture");
+        KIRA_CHECK(images.empty() || so.pictures, "--image needs the vision file (--mmproj FILE)");
         std::vector<int> prompt;
+        std::vector<PicturePtr> held;
         if (cmd == "run") {
-            Json ms = Json::array(), m = Json::object();
-            m.set("role", "user").set("content", text);
-            ms.add(m);
-            prompt = chat_prompt(t, ms, nullptr, so.chat);
+            Json ms = Json::array();
+            ms.add(question(text, images));
+            prompt = chat_prompt(t, ms, nullptr, so.chat, from_files(so.pictures, held));
             KIRA_CHECK((int) prompt.size() < eo.ctx, "the text has %zu tokens, the context %d (raise --ctx)", prompt.size(), eo.ctx);
         }
         const int sock = cmd == "serve" ? reserve_address(so) : -1;
@@ -381,7 +456,7 @@ int main(int argc, char ** argv) {
         catch_signals();                          // until here Ctrl-C ends the program at once
         KIRA_LOG("ready after %.0f s, context %d tokens", now_s() - t0, e.ctx());
         if (cmd == "serve") return serve(e, t, so, sock);
-        if (cmd == "chat") return chat(e, t, so.chat, so.sample);
+        if (cmd == "chat") return chat(e, t, so.chat, so.sample, so.pictures);
         if (cmd == "bench") return bench(e, t, text, gen > 0 ? gen : 128);
         const Answer a = answer(e, t, prompt, so.chat.think, so.sample, gen > 0 ? gen : 1 << 30, true);
         KIRA_LOG("[%d prompt tokens, %.0f/s; %d generated, %.1f/s; %s]", a.prompt, a.prompt / vmax(1e-9, a.t_prompt), a.made, a.made / vmax(1e-9, a.t_gen), e.experts().summary().c_str());
