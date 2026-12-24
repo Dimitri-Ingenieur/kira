@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "server.h"
+#include "anthropic.h"
 #include "writer.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <condition_variable>
 #include <deque>
@@ -27,13 +29,14 @@ void catch_signals() {
 }
 
 namespace {
-struct HttpError { int code; std::string text; };
+struct HttpError { int code; std::string text; const char * why = ""; };       // why: Anthropic's name for some of them
 
 struct Job {                                      // one request on its way through the engine
     std::vector<int> prompt;
     std::vector<PicturePtr> pictures;             // those in the prompt: they must live until it is computed
     SampleOptions sample;
     int max_new = 0;
+    int common = 0;                               // tokens at the start that other conversations will probably share: system text and tools
     std::atomic<bool> cancel{false};
     // filled by the engine thread
     std::mutex m;
@@ -78,13 +81,16 @@ public:
     bool reply(int code, const std::string & text, const char * type = "application/json") const {
         const char * why = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : code == 404 ? "Not Found" :
                            code == 405 ? "Method Not Allowed" : code == 413 ? "Content Too Large" : code == 503 ? "Service Unavailable" : "Internal Server Error";
-        return send_all(strf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n", code, why, type, text.size()) + cors + "\r\n" + text);
+        const char * retry = code == 401 ? "x-should-retry: false\r\n" : "";     // Claude Code would try for minutes without a word
+        return send_all(strf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s", code, why, type, text.size(), retry) + cors + "\r\n" + (method == "HEAD" ? "" : text));
     }
-    bool fail(int code, const std::string & text) const {
+    bool events() const { return send_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n" + cors + "\r\n"); }
+    bool fail(const HttpError & x) const {
+        if (path.compare(0, 12, "/v1/messages") == 0 || !header("anthropic-version").empty()) return reply(x.code, api_error(x.code, x.text, x.why).dump());
         Json e = Json::object(), r = Json::object();
-        e.set("message", text).set("type", code < 500 ? "invalid_request_error" : "server_error").set("code", code);
+        e.set("message", x.text).set("type", x.code < 500 ? "invalid_request_error" : "server_error").set("code", x.code);
         r.set("error", e);
-        return reply(code, r.dump());
+        return reply(x.code, r.dump());
     }
     void read() {
         std::string in;
@@ -161,6 +167,7 @@ struct Server {
     std::atomic<u64> count{0};
     std::string stats = "{}";                     // written by the engine thread, guarded by m
     const time_t born = time(nullptr);
+    const int think_start = t.find("<think>"), think_end = t.find("</think>"), user = t.find("<\xef\xbd\x9cUser\xef\xbd\x9c>"), dsml = t.find(ChatParser::shown(ChatParser::MARK));
 
     // ------------------------------------------------------------------------------------------------ engine thread
     void work(Job & j) {
@@ -168,8 +175,14 @@ struct Server {
         const int n = (int) j.prompt.size();
         const int keep = e.reuse(j.prompt);
         j.push([&] { j.cached = j.prefill = keep; });
-        e.on_progress = [&](int done, int) { j.push([&] { j.prefill = keep + done; }); return !j.cancel.load() && !g_signal.load(); };
-        const float * z = e.eval(j.prompt.data() + keep, n - keep);
+        const float * z = nullptr;
+        int at = keep;
+        e.on_progress = [&](int done, int) { j.push([&] { j.prefill = at + done; }); return !j.cancel.load() && !g_signal.load(); };
+        for (int to : {j.common, n}) if (to > at && (to == n || e.reaches(to))) {
+            if (!(z = e.eval(j.prompt.data() + at, to - at))) break;
+            if (to < n) e.checkpoint();           // here they may go on
+            at = to;
+        }
         e.on_progress = nullptr;
         if (!z) { if (!j.cancel.load()) j.push([&] { j.error = CLOSING; }); return; }
         e.checkpoint(1);                          // the next question usually differs from the last prompt token on
@@ -266,14 +279,17 @@ struct Server {
         if (s.repeat <= 0) throw HttpError{400, "repeat_penalty must be positive"};
         if (const Json * b = q.get("logit_bias")) for (auto & p : b->o) s.bias.emplace_back(atoi(p.first.c_str()), (float) p.second.num());
         if (q.num("n", 1) != 1) throw HttpError{400, "n must be 1"};
-        j->max_new = (int) vmin(1e9, q.num("max_completion_tokens", q.num("max_tokens", 1e9)));
+        j->max_new = (int) vmin(1e9, vmax(-1.0, q.num("max_completion_tokens", q.num("max_tokens", 1e9))));
         return j;
     }
     void enqueue(const std::shared_ptr<Job> & j) {
         const int room = e.ctx() - (int) j->prompt.size();
         if (room < 1) throw HttpError{400, strf("the prompt has %zu tokens, the context %d (start with a larger --ctx)", j->prompt.size(), e.ctx())};
         if (j->max_new < 0) throw HttpError{400, "max_tokens must not be negative"};
-        j->max_new = vmin(vmax(1, j->max_new), room);
+        j->max_new = vmin(j->max_new, room);
+        const std::vector<int> & p = j->prompt;
+        const size_t u = (size_t) (std::find(p.begin(), p.end(), user) - p.begin());
+        if (u >= 4096 && u < p.size()) j->common = (int) u;                    // stopping there costs a pass, which must be worth it
         { std::lock_guard<std::mutex> l(m); line.push_back(j); }
         cv.notify_all();
     }
@@ -319,8 +335,44 @@ struct Server {
         return x;
     }
 
+    PictureTokens look(Job & j) const {           // the tokens of the pictures in a prompt; null without the vision file
+        if (!o.pictures) return nullptr;
+        return [&](const Json & block) {
+            const PicturePtr p = o.pictures->add(picture_file(block, false));
+            j.pictures.push_back(p);
+            std::vector<int> v;
+            for (int i = 0; i < p->tokens(); i++) v.push_back(p->id(i));
+            return v;
+        };
+    }
+    // a prompt may end inside an answer; the last of the two marks tells whether it is still reasoning
+    bool reasoning(const std::vector<int> & prompt) const {
+        for (size_t i = prompt.size(); i--;) { if (prompt[i] == think_end) return false; if (prompt[i] == think_start) return true; }
+        return false;
+    }
+    struct Piece { std::string why, said; std::vector<ToolCall> calls; int thought = 0; };       // thought: tokens of reasoning
+    // The next piece of an answer, after half a second at most and then perhaps empty.  False: there is no more.
+    bool next(Job & j, ChatParser & ps, Piece & p) const {
+        std::deque<int> got;
+        bool done;
+        {
+            std::unique_lock<std::mutex> l(j.m);
+            j.cv.wait_for(l, std::chrono::milliseconds(500), [&] { return !j.out.empty() || j.done; });
+            got.swap(j.out);
+            done = j.done;
+        }
+        for (int k : got) {
+            p.thought += ps.thinking();
+            if (k == think_end && ps.thinking()) { ps.end_think(); (void) ps.feed("", p.why, p.said, p.calls); continue; }
+            if (t.control(k) && k != dsml) continue;
+            if (!ps.feed(k == dsml ? ChatParser::MARK : t.bytes(k), p.why, p.said, p.calls)) { j.cancel = true; break; }
+        }
+        return !done;
+    }
+
     void generate(Conn & c, const Json & q, bool chat) {
         std::shared_ptr<Job> j = make_job(q);
+        if (!j->max_new) j->max_new = 1;
         const bool stream = q.flag("stream", false);
         ChatOptions co;
         const Json * tools = nullptr;
@@ -332,15 +384,7 @@ struct Server {
             tools = q.get("tools");
             if (tools && (!tools->is(Json::ARR) || tools->a.empty())) tools = nullptr;
             if (tools && q.str("tool_choice") == "none") tools = nullptr;
-            PictureTokens see;
-            if (o.pictures) see = [&](const Json & block) {
-                const PicturePtr p = o.pictures->add(picture_file(block, false));
-                j->pictures.push_back(p);
-                std::vector<int> v;
-                for (int i = 0; i < p->tokens(); i++) v.push_back(p->id(i));
-                return v;
-            };
-            j->prompt = chat_prompt(t, *ms, tools, co, see);
+            j->prompt = chat_prompt(t, *ms, tools, co, look(*j));
         } else {
             const Json * p = q.get("prompt");
             if (p && p->is(Json::ARR) && p->a.size() == 1 && p->a[0].is(Json::STR)) p = &p->a[0];
@@ -356,11 +400,7 @@ struct Server {
         }
         enqueue(j);
 
-        const int think_end = t.find("</think>");
-        // a prompt may end inside an answer; the last of the two marks tells whether it is still reasoning
-        bool thinking = false;
-        if (chat && co.think) for (size_t i = j->prompt.size(); i--;) { if (j->prompt[i] == think_end) break; if (j->prompt[i] == t.find("<think>")) { thinking = true; break; } }
-        ChatParser ps(thinking, tools != nullptr, stops(q));
+        ChatParser ps(chat && co.think && reasoning(j->prompt), tools != nullptr, stops(q));
         const std::string id = strf("%s-%llx%04llx", chat ? "chatcmpl" : "cmpl", (unsigned long long) born, (unsigned long long) ++count);
         const std::string name = q.str("model", o.name);
         auto frame = [&](Json choice) {
@@ -377,7 +417,7 @@ struct Server {
         auto begin = [&] {
             if (started) return;
             started = true;
-            alive &= c.send_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n" + c.cors + "\r\n");
+            alive &= c.events();
             if (chat) {
                 Json d = Json::object(), ch = Json::object();
                 d.set("role", "assistant").set("content", "");
@@ -408,24 +448,12 @@ struct Server {
         if (echo) { const std::string s = t.decode(j->prompt); give("", s, {}); }
 
         double beat = now_s();
-        for (bool done = false; !done;) {
-            std::deque<int> got;
-            {
-                std::unique_lock<std::mutex> l(j->m);
-                j->cv.wait_for(l, std::chrono::milliseconds(500), [&] { return !j->out.empty() || j->done; });
-                got.swap(j->out);
-                done = j->done;
-                if (done && !j->error.empty() && !started) { l.unlock(); throw HttpError{500, j->error}; }
-            }
-            std::string r, s;
-            std::vector<ToolCall> tc;
-            for (int k : got) {
-                if (chat && k == think_end && ps.thinking()) { ps.end_think(); (void) ps.feed("", r, s, tc); continue; }
-                if (t.control(k) && t.bytes(k).find("DSML") == std::string::npos) continue;
-                if (!ps.feed(t.bytes(k), r, s, tc)) { j->cancel = true; break; }
-            }
-            give(r, s, tc);
-            if (!done && now_s() - beat > 5) {    // keeps connections open during long prompts and notices closed ones
+        for (bool more = true; more;) {
+            Piece p;
+            more = next(*j, ps, p);
+            if (!more && !j->error.empty() && !started) throw HttpError{500, j->error};
+            give(p.why, p.said, p.calls);
+            if (more && now_s() - beat > 5) {     // keeps connections open during long prompts and notices closed ones
                 beat = now_s();
                 if (stream) { begin(); alive &= c.send_all(strf(": %d of %zu prompt tokens\n\n", j->prefill, j->prompt.size())); }
             }
@@ -467,6 +495,68 @@ struct Server {
         f.set("usage", usage(*j)).set("timings", timings(*j));
         c.reply(200, f.dump());
     }
+    // ---- Anthropic's API
+    static Json spent(const Job & j, int thought) {
+        Json u = Json::object(), d = Json::object();
+        d.set("thinking_tokens", thought);
+        u.set("input_tokens", (int) j.prompt.size() - j.cached).set("cache_creation_input_tokens", 0).set("cache_read_input_tokens", j.cached).set("output_tokens", j.made).set("output_tokens_details", d);
+        return u;
+    }
+    void messages(Conn & c, const Json & q, bool count) {
+        auto has = [&](const char * k) { const Json * x = q.get(k); return x && !x->is(Json::NUL); };
+        // these two would get a wrong answer if they were passed over; the SDKs then send the whole conversation
+        if (has("thread")) throw HttpError{400, "thread is not available: this server keeps no conversations, send the whole one", "thread_unsupported_request"};
+        if (has("compaction") && !count) throw HttpError{400, "compaction is not available: ask for a summary in a message"};
+        std::shared_ptr<Job> j = make_job(q);
+        const PictureTokens see = look(*j);
+        const MessagesRequest r = messages_request(q, o.chat, [&](const Json & block) {
+            KIRA_CHECK(see, "the server was started without the vision file (--mmproj)");
+            (void) see(block);
+        });
+        j->prompt = chat_prompt(t, r.messages, &r.tools, r.chat, see);
+        t.encode(ChatParser::shown(r.forced), true, j->prompt);
+        const int n = (int) j->prompt.size(), most = e.ctx() - vmin(j->max_new, vmin(8192, e.ctx() / 8));      // room for a short answer at least
+        if (count) { Json x = Json::object(); x.set("input_tokens", n); c.reply(200, x.dump()); return; }
+        if (n > most) throw HttpError{400, strf("prompt is too long: %d tokens > %d maximum", n, most)};       // at these words Claude Code sums up the conversation
+        const bool cut = j->max_new > e.ctx() - n;                             // the end of the context comes first
+        enqueue(j);
+
+        const bool think = r.chat.think && reasoning(j->prompt), stream = q.flag("stream", false);
+        ChatParser ps(think, r.calls, r.stops);
+        bool alive = true, started = false;
+        MessageWriter w(strf("msg_%llx%04llx", (unsigned long long) born, (unsigned long long) ++this->count), q.str("model", o.name), think, r.show,
+                        stream ? [&](const Json & x) { alive &= c.send_all("event: " + x.str("type") + "\ndata: " + x.dump() + "\n\n"); } : MessageWriter::Send());
+        Piece first;
+        (void) ps.feed(r.forced, first.why, first.said, first.calls);
+        int thought = 0;
+        auto use = [&] { std::lock_guard<std::mutex> l(j->m); return spent(*j, thought); };
+        double beat = now_s();
+        for (bool more = true; more;) {
+            Piece p;
+            more = next(*j, ps, p);
+            if (!more && !j->error.empty()) {
+                if (!started) throw HttpError{500, j->error};
+                c.send_all("event: error\ndata: " + api_error(500, j->error).dump() + "\n\n");
+                return;
+            }
+            if (stream && !started) {
+                started = true;
+                alive &= c.events();
+                w.start(use());
+            }
+            thought += p.thought;
+            if (r.one_call && !p.calls.empty()) { p.calls.resize(1); j->cancel = true; more = false; }
+            w.add(p.why, p.said, p.calls, r.one_call && !p.calls.empty() ? nullptr : ps.writing(), p.thought);
+            if (more && now_s() - beat > 5) { beat = now_s(); w.wait(); }
+            if (!alive || c.gone()) { j->cancel = true; return; }
+        }
+        Piece p;
+        if (!ps.calling() || (j->stopped && !w.calls())) ps.finish(p.why, p.said, p.calls);        // the start of a call that never came is text
+        w.add(p.why, p.said, p.calls, nullptr, 0);
+        const bool by_itself = j->cancel || (j->stopped && !ps.writing());     // not in the middle of a call: nobody should run that
+        const Json m = w.finish(!ps.stopped_by().empty() ? "stop_sequence" : by_itself ? (w.calls() ? "tool_use" : "end_turn") : cut && !j->stopped ? "model_context_window_exceeded" : "max_tokens", ps.stopped_by(), use());
+        if (!stream) c.reply(200, m.dump());
+    }
     static Json call_json(const ToolCall & x, const std::string & id, size_t i, bool index) {
         Json f = Json::object(), r = Json::object();
         f.set("name", x.name).set("arguments", x.args);
@@ -483,27 +573,38 @@ struct Server {
             if (!o.cors.empty()) c.cors = "Access-Control-Allow-Origin: " + o.cors + "\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
             if (c.method == "OPTIONS") { c.reply(204, ""); return; }
             if (c.path == "/health" || c.path == "/v1/health") { c.reply(200, "{\"status\":\"ok\"}"); return; }
-            if (!o.api_key.empty() && c.header("authorization") != "Bearer " + o.api_key) throw HttpError{401, "missing or wrong API key"};
-            if (c.path == "/v1/models" || c.path == "/models") {
-                Json x = Json::object(), l = Json::array(), r = Json::object();
+            if (!o.api_key.empty() && c.header("authorization") != "Bearer " + o.api_key && c.header("x-api-key") != o.api_key) throw HttpError{401, "missing or wrong API key"};
+            auto asked = [&] {
+                if (c.method != "POST") throw HttpError{405, "use POST"};
+                Json q;
+                try { q = Json::parse(c.body); } catch (const std::exception & x) { throw HttpError{400, x.what()}; }
+                if (!q.is(Json::OBJ)) throw HttpError{400, "the body must be a JSON object"};
+                return q;
+            };
+            if (c.path == "/v1/models" || c.path == "/models" || c.path == "/v1/models/" + o.name) {
+                Json x = Json::object(), l = Json::array(), r = Json::object();      // for the clients of both APIs
                 x.set("id", o.name).set("object", "model").set("created", (i64) born).set("owned_by", "local").set("context_length", e.ctx()).set("max_model_len", e.ctx());
+                char when[32];
+                tm g;
+                strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&born, &g));
+                x.set("type", "model").set("display_name", o.name).set("created_at", when).set("max_input_tokens", e.ctx()).set("max_tokens", e.ctx());
                 l.add(x);
-                r.set("object", "list").set("data", l);
-                c.reply(200, r.dump());
+                r.set("object", "list").set("data", l).set("has_more", false).set("first_id", o.name).set("last_id", o.name);
+                c.reply(200, (c.path.size() > 10 ? x : r).dump());
             } else if (c.path == "/stats") {
                 std::string s;
                 { std::lock_guard<std::mutex> l(m); s = stats; }
                 c.reply(200, s);
             } else if (c.path == "/v1/chat/completions" || c.path == "/chat/completions" || c.path == "/v1/completions" || c.path == "/completions") {
-                if (c.method != "POST") throw HttpError{405, "use POST"};
-                Json q;
-                try { q = Json::parse(c.body); } catch (const std::exception & x) { throw HttpError{400, x.what()}; }
-                if (!q.is(Json::OBJ)) throw HttpError{400, "the body must be a JSON object"};
+                const Json q = asked();
                 try { generate(c, q, c.path.find("chat") != std::string::npos); } catch (const std::runtime_error & x) { throw HttpError{400, x.what()}; }
+            } else if (c.path == "/v1/messages" || c.path == "/v1/messages/count_tokens") {
+                const Json q = asked();
+                try { messages(c, q, c.path.size() > 12); } catch (const std::runtime_error & x) { throw HttpError{400, x.what()}; }
             } else throw HttpError{404, "nothing at " + c.path};
         } catch (const HttpError & x) {
-            if (x.code) c.fail(x.code, x.text);
-        } catch (const std::exception & x) { c.fail(500, x.what()); }
+            if (x.code) c.fail(x);
+        } catch (const std::exception & x) { c.fail({500, x.what()}); }
     }
 };
 }  // namespace
@@ -544,7 +645,7 @@ int serve(Engine & e, const Tokenizer & t, const ServerOptions & o, int s) {
         }
         close(s);
     });
-    KIRA_LOG("listening on http://%s:%d/v1 (model \"%s\")", o.host.c_str(), o.port, o.name.c_str());
+    KIRA_LOG("listening on http://%s:%d/v1 (model \"%s\"); for Claude Code ANTHROPIC_BASE_URL=http://%s:%d", o.host.c_str(), o.port, o.name.c_str(), o.host.c_str(), o.port);
     sv.loop();
     door.join();
     for (int i = 0; i < 100 && sv.conns.load(); i++) usleep(50000);        // let them say goodbye

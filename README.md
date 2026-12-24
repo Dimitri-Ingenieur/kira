@@ -4,7 +4,8 @@
 single graphics card. The model is far larger than the memory of such a card, so VRAM, RAM and SSD together hold it. No
 llama.cpp, no PyTorch: C++17 with its own kernels for the CPU and for AMD and NVIDIA cards.
 
-- OpenAI-compatible server with streaming, tool calls and reasoning, plus a chat in the terminal
+- server with the APIs of OpenAI and Anthropic, with streaming, tool calls and reasoning, plus a chat in the terminal
+- Claude Code can work with it
 - questions about pictures, with the vision encoder of the model (`mmproj` file)
 - experts are spread over VRAM, RAM and SSD and move by how often they are used
 - GPU, CPU cores and SSD work at the same time
@@ -51,7 +52,7 @@ does. `speed` measures and wants the machine for itself.
 
 ```sh
 M=/path/to/model        # the directory with the .gguf parts, or the one above it
-./kira serve $M         # OpenAI API on http://127.0.0.1:8081/v1
+./kira serve $M         # OpenAI's API on http://127.0.0.1:8081/v1, Anthropic's on http://127.0.0.1:8081
 ./kira chat  $M         # in the terminal
 ./kira run   $M -p "Hello"
 ./kira run   $M -p "What does it say?" --image photo.jpg
@@ -69,7 +70,7 @@ The vision encoder is a file of its own, `mmproj-F16.gguf` (or BF16, F32) from t
 the model or one directory above, kira finds it by itself; `--mmproj FILE` names another one and `--no-mmproj` leaves it out.
 It takes 1 GB of RAM and no VRAM of the experts.
 
-Requests carry pictures in the format of OpenAI, as `data:` URL with base64. Addresses are not fetched:
+Requests carry pictures in base64, in the format of OpenAI as `data:` URL or in that of Anthropic. Addresses are not fetched:
 
 ```json
 {"messages": [{"role": "user", "content": [
@@ -82,13 +83,50 @@ PNG, GIF (the first image) and BMP can be read, up to 64 million pixels. A pictu
 scaled down. On the MI50 a photo of 640 x 488 pixels takes the encoder 0.7 s and the largest size 3 s, only the first time
 that it occurs.
 
+### Claude Code
+
+```sh
+./kira serve $M --ctx 200000
+```
+
+and in the directory of your project:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8081 ANTHROPIC_AUTH_TOKEN=kira ANTHROPIC_MODEL=kira \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude --permission-mode default
+```
+
+The token is the `--api-key` of the server, or any word if it has none. `CLAUDE_CODE_MAX_CONTEXT_TOKENS` should be the same
+as `--ctx`: Claude Code sums up a conversation before it gets longer than that. It keeps 33,000 tokens free for this, so the
+default context of 65536 would leave little.
+
+- The first question of a session comes with about 12,000 tokens of instructions and tools. The RTX PRO 6000 (see below)
+  takes 5.5 s for them. The next session in the same directory shares most of them and begins after 1.5 s; so does the one
+  after `/clear`.
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` keeps Claude Code from calling other servers for updates and statistics.
+  `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` saves the request for a title at the start of each session.
+- Claude Code hides the reasoning. With `"showThinkingSummaries": true` in its settings, Ctrl+O shows it.
+- The web search and the safety check of the permission mode `auto` run on Anthropic's own servers. Here the model has no web
+  search, and in the mode `auto` Claude Code asks before actions that need the check. That is so with the command above; without
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` it may ask this server, and then the model would judge its own actions.
+- PDF files cannot be read as such; the model is told so and can use the tools of your system.
+
 ### API
 
-`/v1/chat/completions` and `/v1/completions` (both also with `stream`), `/v1/models`, `/health`, `/stats`. Tool calls,
-reasoning as `reasoning_content`, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p` and repetition penalties.
-`reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or 1 to 100) or
-`chat_template_kwargs.enable_thinking` control the reasoning. Requests are computed one after the other.
-`response_format` is ignored.
+Of OpenAI: `/v1/chat/completions` and `/v1/completions` (both also with `stream`). Tool calls, reasoning as
+`reasoning_content`, `stop`, `seed`, `temperature`, `top_p`, `top_k`, `min_p` and repetition penalties. `reasoning_effort`
+(`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or 1 to 100) or `chat_template_kwargs.enable_thinking` control
+the reasoning. `response_format` is ignored.
+
+Of Anthropic: `/v1/messages` (also with `stream`) and `/v1/messages/count_tokens`, with system messages between the others,
+tools that are loaded later, `tool_choice`, `stop_sequences`, `thinking` and `output_config`. The model reasons if `thinking`
+is `adaptive` or `enabled`, as much as `effort` says. A `format` is shown to the model but not enforced. Reasoning that is
+not to be shown comes back in the signature as plain text, so that the conversation can go on from there. If a conversation
+with tool calls goes on without tools, a sentence at its end tells the model so. Not available are tools that Anthropic runs,
+message threads, compaction by the server, batches and files.
+
+For both: `/v1/models`, `/health`, `/stats`. The key of `--api-key` is expected as `Authorization: Bearer` or `x-api-key`.
+Requests are computed one after the other.
 
 ### Settings
 
@@ -165,8 +203,9 @@ One token at a time, without guesses, the first answer came at 65 tokens/s, late
   meet. While the GPU computes the attention, the experts that the next layer will probably need are already on their way.
   The upper layers compute only the tokens that the result depends on, which is exact.
 - **Engram** (tables on the SSD) is read while the GPU is already computing.
-- **Conversations** continue from the last position they share with an earlier prompt; a few of them stay in RAM while others
-  are being answered.
+- **Conversations** continue from the last position they share with an earlier prompt; a few of them stay in RAM (up to 2 GB,
+  about 650,000 tokens) while others are being answered. The state behind a long system text with its tools is kept, too,
+  because new conversations often begin with the same one.
 - **Pictures:** the weights of the vision encoder wait in RAM and go to the GPU a layer at a time, into memory that the
   language model uses only during its own passes. In the text, the positions of a picture carry numbers that belong to its
   content, so a conversation with pictures is recognised and continued like any other.
@@ -200,7 +239,8 @@ Speculative decoding with a draft model, several requests at once, enforced JSON
 | `src/kernels.inl`, `src/kernels80.inl`, `src/kernel_args.h`, `src/dispatch.inl` | GPU kernels; those in the second file only for NVIDIA from sm_80 on |
 | `src/gpu.*`, `src/gpu_hip.cpp`, `src/gpu_cuda*.cpp`, `src/gpu_emu.cpp` | GPU runtimes: AMD, NVIDIA and the emulation on the CPU |
 | `src/gguf.*`, `src/quant.*`, `src/layout.h` | files and weight formats |
-| `src/tokenizer.*`, `src/chat.*`, `src/server.*`, `src/json.*`, `src/main.cpp` | text, API, command line |
+| `src/tokenizer.*`, `src/chat.*`, `src/json.*` | text and the format of the model |
+| `src/server.*`, `src/anthropic.*`, `src/main.cpp` | API of OpenAI and Anthropic, command line |
 | `src/selftest.*`, `src/tiny.*`, `tests/` | checks; `tests/oracle.cpp` and `tests/t_tok.cpp` need llama.cpp for comparison |
 | `third_party/wuffs/` | decoders for JPEG, PNG, GIF and BMP |
 
@@ -211,4 +251,4 @@ the codebooks of the IQ formats from ggml, the image decoders from Wuffs, the wo
 the character classes from the Unicode Character Database. [NOTICE](NOTICE) lists them. The model itself is not part of this
 project and has its own license.
 
-This project is not affiliated with DeepSeek, AMD or NVIDIA.
+This project is not affiliated with DeepSeek, Anthropic, OpenAI, AMD or NVIDIA.

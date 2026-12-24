@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// HTTP server with OpenAI's API.  One request is computed at a time, the others wait in line.
+// HTTP server with the APIs of OpenAI and Anthropic.  One request is computed at a time, the others wait in line.
 #pragma once
 #include "chat.h"
 #include "engine.h"

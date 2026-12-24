@@ -18,7 +18,7 @@ static const char * USAGE =
 "\n"
 "kira COMMAND [MODEL] [options]\n"
 "\n"
-"  serve MODEL            HTTP server with OpenAI's API (default)\n"
+"  serve MODEL            HTTP server with the APIs of OpenAI and Anthropic (default)\n"
 "  chat MODEL             conversation in the terminal\n"
 "  run MODEL -p TEXT      one answer; with --image FILE about a picture\n"
 "  bench MODEL            measures prompt and answer speed and shows where the time goes\n"

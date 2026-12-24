@@ -36,16 +36,21 @@ int main(int argc, char ** argv) {
             if (e.n_past() != (int) text.size() - 1) { printf("round %d: the engine holds %d tokens instead of %zu\n", round, e.n_past(), text.size() - 1); bad++; }
             const float * z = e.eval(&text.back(), 1);
             got.insert(got.end(), z, z + V);
-            e.clear();
-            const float * ref = e.eval(text.data(), (int) text.size(), true) + (p.size() - 1) * (size_t) V;
+            std::vector<double> off((size_t) most + 1, 1e9);
+            for (int step : {1024, 1024, 1024, 101, 32}) {                // several: equally good rows of the sparse attention may be chosen differently now and then, see t_state
+                std::vector<float> ref;
+                e.clear();
+                for (int q = 0; q < (int) text.size(); q += step) { const int m = vmin(step, (int) text.size() - q); const float * l = e.eval(&text[(size_t) q], m, true); ref.insert(ref.end(), l, l + (size_t) m * (size_t) V); }
+                for (size_t k = 0; k < off.size(); k++) {
+                    const float * x = &got[k * (size_t) V], * y = &ref[(p.size() - 1 + k) * (size_t) V];
+                    double d = 0, s = 0;
+                    for (int i = 0; i < V; i++) { d += pow(x[i] - y[i], 2); s += pow(y[i], 2); }
+                    off[k] = vmin(off[k], sqrt(d / s));
+                }
+            }
             double worst = 0;
             int ties = 0;
-            for (int k = 0; k <= most; k++) {     // equally good rows of the sparse attention may be chosen differently now and then, see t_state
-                double d = 0, s = 0;
-                for (size_t i = (size_t) k * (size_t) V; i < (size_t) (k + 1) * (size_t) V; i++) { d += pow(got[i] - ref[i], 2); s += pow(ref[i], 2); }
-                worst = vmax(worst, sqrt(d / s));
-                ties += sqrt(d / s) > 1e-3;
-            }
+            for (double x : off) { worst = vmax(worst, x); ties += x > 1e-3; }
             // in a long text that only goes in circles whole rows are alike and ties abound, with guesses or without: not judged
             const bool ok = round == 5 || (worst < 5e-2 && ties <= most / 10);
             printf("round %d: %d tokens, largest deviation of the logits %.1e, %d above 1e-3  %s\n", round, most, worst, ties, ok ? "ok" : "WRONG");

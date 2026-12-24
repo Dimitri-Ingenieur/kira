@@ -613,7 +613,7 @@ const float * Engine::eval(const int * tok, int n, bool all) {
     const u64 l0 = gpu->launches;
     const int start = (int) hist.size(), end = start + n;
     const bool batch = n * h.n_used > KIRA_MAXJOB || n > 4;
-    KIRA_CHECK(full_from == 0 || start - h.win + 1 >= full_from || end >= full_from + h.win, "the window at position %d was not computed", start);
+    KIRA_CHECK(reaches(end), "the window at position %d was not computed", start);
     // rows below this position are missing in the upper layers when the prompt is worked off without them
     const int from = need(h.n_layer - 1, end, all);
     if (from > full_from && from > start) full_from = from;
@@ -700,7 +700,7 @@ void Engine::park() {                             // another conversation is abo
     checkpoint();
     Talk t;
     t.hist = hist;
-    t.snaps.assign(snaps.size() > 4 ? snaps.end() - 4 : snaps.begin(), snaps.end());
+    for (size_t i = 0; i < snaps.size(); i++) if (!i || i + 3 >= snaps.size()) t.snaps.push_back(snaps[i]);     // the first: others may share the text up to there
     size_t n = 0;
     for (int il = 0; il < hp().n_layer; il++) n += comp_bytes(il, (int) hist.size());
     t.comp.resize(n);
@@ -719,7 +719,7 @@ int Engine::resume(const Talk & t, int c) {       // its first c tokens; the win
     hist.assign(t.hist.begin(), t.hist.begin() + c);
     for (const Snap & s : t.snaps) if (s.pos <= c) snaps.push_back(s);
     const u8 * s = t.comp.data();
-    for (int il = 0; il < hp().n_layer; il++) if (const size_t b = comp_bytes(il, c)) { carry(comp[(size_t) il], s, b, true); s += comp_bytes(il, (int) t.hist.size()); }
+    for (int il = 0; il < hp().n_layer; il++) { if (const size_t b = comp_bytes(il, c)) carry(comp[(size_t) il], s, b, true); s += comp_bytes(il, (int) t.hist.size()); }
     return c;
 }
 int Engine::reuse(const std::vector<int> & prompt) {
@@ -730,7 +730,7 @@ int Engine::reuse(const std::vector<int> & prompt) {
     auto whole = [&](int p, int from) { return from == 0 || p - w >= from || (int) prompt.size() >= from + h.win; };
     auto last = [&](const std::vector<Snap> & v, int c) { int b = -1; for (size_t i = 0; i < v.size(); i++) if (v[i].pos <= c && whole(v[i].pos, v[i].full_from)) b = (int) i; return b; };
     int c = common(hist), best = last(snaps, c);
-    bool direct = (c == (int) hist.size() || vmax(0, c - w) >= ring_lo) && whole(c, full_from);
+    bool direct = (c == (int) hist.size() || (vmax(0, c - w) >= ring_lo && (c % 2 == 0 || c > half_from))) && whole(c, full_from);
     int from = direct ? c : best < 0 ? 0 : snaps[(size_t) best].pos, other = -1;
     for (size_t i = 0; i < talks.size(); i++) {   // does one that waits know more of the prompt?
         const int b = last(talks[i].snaps, common(talks[i].hist));
@@ -738,7 +738,7 @@ int Engine::reuse(const std::vector<int> & prompt) {
     }
     Talk t;
     if (other >= 0) { t = std::move(talks[(size_t) other]); talks.erase(talks.begin() + other); }
-    if (!snaps.empty() && snaps.back().pos > (other < 0 ? c : 0)) park();
+    if (!snaps.empty() && snaps.back().pos > (other < 0 ? c : 0)) { park(); best = last(snaps, c); }       // it may have dropped a snapshot
     if (other >= 0) {
         c = resume(t, common(t.hist));
         best = last(snaps, c);
@@ -767,7 +767,8 @@ int Engine::reuse(const std::vector<int> & prompt) {
         gpu->finish(Q_MAIN);
         hist.resize((size_t) p);
         full_from = vmax(s.full_from, vmax(0, p - h.win));
-        ring_lo = p - n;
+        ring_lo = vmax(0, p - w);                 // the oldest row was perhaps overwritten before the snapshot was taken
+        half_from = p - 1;                        // a snapshot holds only the last of them
         ring_hi = p;
         c = p;
     }

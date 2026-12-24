@@ -76,7 +76,7 @@ build/emu/%.o: src/%.cpp build/config
 	$(CXX) $(FLAGS) -MMD -MP -c $< -o $@
 
 # ---- tests
-TESTS   := t_cpu t_quant t_moe t_chat t_picture
+TESTS   := t_cpu t_quant t_moe t_chat t_anthropic t_picture
 build/tests/%: tests/%.cpp $(filter-out build/emu/main.o,$(EMU)) build/config
 	@mkdir -p build/tests
 	$(CXX) $(FLAGS) -o $@ $< $(filter-out build/emu/main.o,$(EMU)) -lpthread -ldl
@@ -87,6 +87,7 @@ check: $(TESTS:%=build/tests/%) build/tests/mkwide
 	build/tests/t_quant build/tests/small.gguf build/tests/small-f32.gguf
 	build/tests/t_moe build/tests/small.gguf
 	build/tests/t_chat build/tests/small.gguf parse
+	build/tests/t_anthropic build/tests/small.gguf
 	build/tests/t_picture build/tests/small.gguf
 
 # changes when the settings do, so that nothing stays behind that was built with others

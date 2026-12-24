@@ -47,6 +47,7 @@ public:
     // Keeps the longest usable common prefix with `prompt` and returns its length (always leaves one token to evaluate).
     // Conversations may take turns: what one of them overwrites waits in the RAM until its text goes on.
     int  reuse(const std::vector<int> & prompt);
+    bool reaches(int end) const { return full_from == 0 || n_past() - hp().win + 1 >= full_from || end >= full_from + hp().win; }      // can an eval end there?  The upper layers may lack rows that it needs
     void clear();                                 // forgets everything
     // Appends tokens; those below zero are positions of pictures, which somebody must hold until then.  Returns the logits of the last one, or of all n when `all` is set (slower, for tests and drafts).
     const float * eval(const int * tok, int n, bool all = false);
@@ -97,13 +98,14 @@ private:
     std::vector<int> hist;                        // all evaluated tokens
     int ring_lo = 0, ring_hi = 0;                 // the rings hold the rows of the positions [ring_lo, ring_hi)
     int full_from = 0;                            // the window rows of every layer are valid from this position on
+    int half_from = 0;                            // and so are the first halves of the pairs (skv, sgate)
     struct Snap { int pos; int full_from; std::vector<u8> rows; };
     std::vector<Snap> snaps;
     struct Talk { std::vector<int> hist; std::vector<Snap> snaps; std::vector<u8> comp; };     // a conversation that waits
     std::vector<Talk> talks;                      // the latest at the end
-    static constexpr size_t TALKS = 1000 << 20;   // bytes that all of them may take
+    static constexpr size_t TALKS = 2000 << 20;   // bytes that all of them may take: about 650,000 tokens
     size_t comp_bytes(int il, int tokens) const { return comp[(size_t) il] ? (size_t) (tokens / hp().ratio[(size_t) il]) * (size_t) (hp().n_kv + hp().n_ik) * 2 : 0; }
-    void restart() { hist.clear(); snaps.clear(); ring_lo = ring_hi = full_from = 0; }
+    void restart() { hist.clear(); snaps.clear(); ring_lo = ring_hi = full_from = half_from = 0; }
     void carry(void * dst, const void * src, size_t n, bool up);
     void park();
     int  resume(const Talk & t, int c);

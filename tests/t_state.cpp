@@ -101,7 +101,7 @@ int main(int argc, char ** argv) {
         std::vector<int> shorter(tok.begin(), tok.begin() + 530), longer(tok.begin(), tok.begin() + 695);
         c = e.reuse(longer);
         printf("continue with a longer prompt: %d kept\n", c);
-        bad += c != 512;
+        bad += c != 512 || e.reaches(600) || !e.reaches(695);             // a stop on the way would need rows that the stopped prompt left out
         e.on_progress = nullptr;
         gen("after a stopped prompt", c, 695, 695 - c);
         e.checkpoint(1);
@@ -158,6 +158,61 @@ int main(int argc, char ** argv) {
         c = e.reuse(r);
         printf("with only 300 common tokens then: %d kept\n", c);
         gen("from there", c, 690, 690 - c);
+        e.clear();                                                        // a snapshot knows the first half of its last pair only
+        e.eval(tok.data(), 28); e.checkpoint();
+        e.eval(&tok[28], 650);
+        r.assign(tok.begin(), tok.begin() + 90); r[60] ^= 1;
+        c = e.reuse(r);
+        printf("back to an early checkpoint: %d kept\n", c);
+        bad += c != 28;
+        gen("from there", c, 60, 60 - c);
+        r[15] ^= 1;
+        c = e.reuse(r);
+        printf("with only 15 common tokens then: %d kept\n", c);
+        r.assign(tok.begin(), tok.begin() + 60);
+        gen("from there", c, 60, 60 - c);
+        e.clear();                                                        // only the first token in common with one that waits: too few for the layers that take two at a time
+        r = {tok[0], tok[1] ^ 1};
+        e.eval(r.data(), 2); e.checkpoint(1);
+        (void) e.reuse(two);
+        e.eval(two.data(), 40);
+        r.assign(tok.begin(), tok.begin() + 90);
+        c = e.reuse(r);
+        printf("one common token: %d kept\n", c);
+        bad += c != 1;
+        gen("from there", c, 4, 1);
+        gen("  and on", 4, 90, 86);
+        e.clear();                                                        // so many checkpoints that a new one drops an old one
+        std::vector<int> odd(tok.begin(), tok.begin() + 1000);
+        odd[100] ^= 1;
+        for (size_t i = 0; i < 200; i += 8) { e.eval(&odd[i], 8); e.checkpoint(); }
+        e.eval(&odd[200], 800);
+        r.assign(tok.begin(), tok.begin() + 150);
+        c = e.reuse(r);
+        printf("many checkpoints and 100 common tokens: %d kept\n", c);
+        bad += c != 96;
+        gen("from there", c, 150, 150 - c);
+        e.clear();                                                        // as far back as the ring of the window reaches: the row before is overwritten
+        e.eval(tok.data(), 1000, true);                                   // with all rows of the upper layers
+        try { for (;;) e.drop(1); } catch (const std::exception &) {}
+        const int edge = e.n_past();
+        odd.assign(tok.begin(), tok.begin() + 1000);
+        odd[(size_t) edge - 1] ^= 1;
+        e.clear();
+        e.eval(odd.data(), 1000, true);
+        r.assign(odd.begin(), odd.begin() + edge + 2); r[(size_t) edge] ^= 1;
+        c = e.reuse(r);
+        e.eval(&r[(size_t) c], edge + 1 - c); e.checkpoint(1);
+        (void) e.reuse(two);
+        e.eval(two.data(), 40);
+        const int back = e.reuse(odd);
+        r.assign(tok.begin(), tok.begin() + edge + 4);
+        printf("back to the edge at %d: %d kept, after another conversation %d", edge, c, back);
+        bad += c != edge || back != edge;
+        c = e.reuse(r);
+        printf(", with one token less in common %d\n", c);
+        gen("from there", c, edge, edge - c);
+        gen("  and on", edge, edge + 4, 1);
         try { std::vector<int> big(5000, 5); e.clear(); e.eval(big.data(), 5000); bad++; printf("too long a prompt was accepted\n"); } catch (const std::exception & x) { printf("too long a prompt: %s\n", x.what()); }
         gen("after the refused prompt", 0, 90, 90);
         if (ties > 6) { bad++; printf("%d ties are too many to be ties\n", ties); }

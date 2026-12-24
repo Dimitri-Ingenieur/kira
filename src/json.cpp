@@ -150,6 +150,7 @@ struct Reader {
         const size_t a = i;
         auto digits = [&] { const size_t k = i; while (i < t.size() && t[i] >= '0' && t[i] <= '9') i++; return i > k; };
         if (t[i] == '-') i++;
+        if (i + 1 < t.size() && t[i] == '0' && t[i + 1] >= '0' && t[i + 1] <= '9') bad("bad number");        // 0644: others would refuse it
         if (!digits()) bad("unexpected character");
         if (i < t.size() && t[i] == '.') { i++; if (!digits()) bad("bad number"); }
         if (i < t.size() && (t[i] | 32) == 'e') { i++; if (i < t.size() && (t[i] == '+' || t[i] == '-')) i++; if (!digits()) bad("bad number"); }
