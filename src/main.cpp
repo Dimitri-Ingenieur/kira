@@ -356,14 +356,20 @@ static int info(const std::string & file) {
 #define NEED(macro, name, has) if (*TEXT(macro) == '1' && !(has)) { fputs(n++ ? ", " : "kira was built for a CPU with ", stderr); fputs(name, stderr); }
 #define NEED_(macro, name) NEED(macro, name, __builtin_cpu_supports(name))
 __attribute__((constructor(101), target("arch=x86-64"))) static void check_cpu() {
-    unsigned a, b, c, d, n = 0;
+    unsigned a, b, c, d, n = 0, gfni = 0, vnni = 0;            // the last two: not every compiler knows their names
     __builtin_cpu_init();
+    __cpuid(0, a, b, c, d);
+    if (a >= 7) {
+        __cpuid_count(7, 0, a, b, c, d);
+        gfni = c & 1 << 8;
+        if (a) { __cpuid_count(7, 1, a, b, c, d); vnni = a & 1 << 4; }
+    }
     __cpuid(1, a, b, c, d);
     NEED_(__SSE3__, "sse3") NEED_(__SSSE3__, "ssse3") NEED_(__SSE4_1__, "sse4.1") NEED_(__SSE4_2__, "sse4.2") NEED_(__POPCNT__, "popcnt")
     NEED_(__AVX__, "avx") NEED(__F16C__, "f16c", c & bit_F16C) NEED_(__AVX2__, "avx2") NEED_(__FMA__, "fma") NEED_(__BMI__, "bmi") NEED_(__BMI2__, "bmi2")
     NEED_(__AVX512F__, "avx512f") NEED_(__AVX512CD__, "avx512cd") NEED_(__AVX512BW__, "avx512bw") NEED_(__AVX512DQ__, "avx512dq") NEED_(__AVX512VL__, "avx512vl")
     NEED_(__AVX512VNNI__, "avx512vnni") NEED_(__AVX512VBMI__, "avx512vbmi") NEED_(__AVX512VBMI2__, "avx512vbmi2") NEED_(__AVX512BITALG__, "avx512bitalg")
-    NEED_(__AVX512VPOPCNTDQ__, "avx512vpopcntdq")
+    NEED_(__AVX512VPOPCNTDQ__, "avx512vpopcntdq") NEED(__GFNI__, "gfni", gfni) NEED(__AVXVNNI__, "avx_vnni", vnni)
     if (n) { fputs(", which this one does not have. \"make\" on this machine builds a program that fits.\n", stderr); _exit(1); }
 }
 #endif

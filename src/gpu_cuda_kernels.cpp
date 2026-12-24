@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // The GPU side on NVIDIA hardware: kernels.inl as PTX, which the driver translates for the card.  Compiled by plain clang without
 // the CUDA SDK, so the few names that its headers would define are defined here.  gpu_cuda.cpp launches the kernels.
+// Compiled twice: for sm_60, which all cards run, and for sm_80, whose tensor cores are in all newer cards, too.
 //
 // What is different from GCN (measured on Pascal):
 //  - a wave is two warps of 32 lanes, and there are no scalar loads: of what all lanes want, each lane of a warp loads its share
 //    and shuffles hand it round (Row, Wide)
 //  - 16 bytes take no longer than 4, but only from an address that is a multiple of 16; and the compiler joins small loads only
-//    where no inline assembly lies between them, so there is none here
+//    where no inline assembly lies between them, so there is none here but for the tensor cores
 //  - fp16 must be converted before anything is computed with it: better once for all lanes and tokens (Word)
-#if __CUDA_ARCH__ >= 700
-#error "Build with CUDAARCH=sm_60: newer cards run that, too, and PTX for them has no shuffle without a mask."
-#endif
 #include "kernel_args.h"
 
 #define __device__ __attribute__((device))
@@ -75,8 +73,13 @@ DEV float exp_(float x) {   // as in the Cephes library; e^88 and e^-87 stand fo
     two.u = (unsigned) ((int) n + 127) << 23;
     return __builtin_fmaf(p, r * r, r + 1.0f) * two.f;
 }
-DEV float of_lane(float v, int l) { return __nvvm_shfl_idx_f32(v, l, 31); }      // what lane l of the warp has in v
+#if __CUDA_ARCH__ >= 700
+DEV float of_lane(float v, int l) { return __nvvm_shfl_sync_idx_f32(~0u, v, l, 31); }      // what lane l of the warp has in v
+DEV unsigned of_lane(unsigned v, int l) { return (unsigned) __nvvm_shfl_sync_idx_i32(~0u, (int) v, l, 31); }
+#else
+DEV float of_lane(float v, int l) { return __nvvm_shfl_idx_f32(v, l, 31); }
 DEV unsigned of_lane(unsigned v, int l) { return (unsigned) __nvvm_shfl_idx_i32((int) v, l, 31); }
+#endif
 template <int N> struct Row {
     float v[N / 32];
     DEV Row() {}
@@ -100,6 +103,9 @@ struct Wide {   // n = 16 or 64
     }
 };
 #include "kernels.inl"
+#if __CUDA_ARCH__ >= 800
+#include "kernels80.inl"
+#endif
 
 // Never called.  The compiler emits those instances of the templates that some code names, so this makes it emit all of dispatch.inl.
 void instances(KernelId k, int type, bool il) {

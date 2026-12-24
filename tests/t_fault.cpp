@@ -10,9 +10,11 @@
 #include <unistd.h>
 
 static std::atomic<int> fuse{0}, reads{0};        // the n-th read from now on fails, 0 = none
+static std::atomic<u64> from{0}, to{0}, lost{0};  // all reads of this part of the file fail; so many did
 extern "C" ssize_t pread(int fd, void * d, size_t n, off_t o) {      // takes the place of the C library's
     static ssize_t (* const real)(int, void *, size_t, off_t) = (ssize_t (*)(int, void *, size_t, off_t)) dlsym(RTLD_NEXT, "pread");
     reads++;
+    if ((u64) o >= from && (u64) o + n <= to) { lost++; errno = EIO; return -1; }
     int f = fuse.load();
     while (f > 0 && !fuse.compare_exchange_weak(f, f - 1)) {}
     if (f == 1) { errno = EIO; return -1; }
@@ -73,6 +75,25 @@ int main(int argc, char ** argv) {
             if (good.size() > 1) printf("%zu outcomes are possible without a failure (a tie between two experts)\n", good.size());
             printf("%d rounds with a failing read: %d ended with an error; afterwards %d still failed and %d gave other logits (largest deviation %.1e)\n", rounds, failed, stuck, wrong, most);
             bad += stuck + wrong + (failed < rounds / 4);
+
+            // The rows of the n-gram table for the next batch are read ahead.  Here that fails, and the prompt is stopped before it
+            // needs them: nothing of this error may be left when the prompt comes back.
+            const int half = o.ubatch;
+            std::vector<int> text(2 * (size_t) half, 5);
+            for (size_t i = (size_t) half; i < text.size(); i++) text[i] = (int) (r() % V);
+            for (int n : {half, 1}) { e.clear(); e.eval(text.data(), n); }           // now the rows of the first half are in memory
+            e.clear();
+            const Gguf g(file);
+            const GgufTensor & rows = g.need("per_layer_token_embd.weight");
+            from = rows.off + 4096; to = rows.off + rows.bytes - 4096;
+            e.on_progress = [&](int done, int) { return done < half; };
+            const bool stopped = !e.eval(text.data(), 2 * half);
+            to = 0;
+            e.on_progress = nullptr;
+            const int kept = e.reuse(text);
+            e.eval(text.data() + kept, 2 * half - kept);                             // throws if the error is still there
+            printf("a prompt was stopped while %d reads for its next batch failed; it came back with %d tokens kept\n", (int) lost.load(), kept);
+            bad += !stopped || !lost || kept != half;
         }
         int thrown = 0;
         const int loads = (int) env_int("LOADS", 40);

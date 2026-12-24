@@ -68,29 +68,41 @@ private:
     void push(void * dst, const void * src, size_t n);
 };
 
-// n-gram memory: hashes the last tokens and reads the rows from disk while the GPU is busy
+// n-gram memory: hashes the last tokens and reads the rows from disk while the GPU is busy.  These are many small reads all over the
+// table, 200,000 for 4096 tokens, and an SSD is only fast when it gets many of them at once: hence threads of its own.
 class Engram {
 public:
-    Engram(const Gguf & g, const HParams & hp, IoPool & io);
-    ~Engram() { for (auto & q : grp) while (q->open.load()) cpu_relax(); }
+    Engram(const Gguf & g, const HParams & hp, Pool & pool);
     int cols() const { return n_cols; }
     // Tokens below zero (pictures) take part in no n-gram: what comes after them sees padding, and they get no rows.
     // hist[i] = token at position pos0 - (ngram-1) + i; starts the reads for tokens pos0 .. pos0+n-1
     void start(const int * hist, i64 pos0, int n);
-    // waits and writes the rows of module e for tokens first .. first+cnt-1 as floats [cnt][cols*dim]
+    void ahead(const int * hist, i64 pos0, int n);     // the same for the batch after that, when there is nothing else to read
+    // waits and writes the rows of module e for tokens first .. first+cnt-1 of the batch started last as floats [cnt][cols*dim]
     void get(int e, int first, int cnt, float * out);
     u64 rows_read = 0, rows_cached = 0;
 private:
     const Gguf & g;
     const HParams & hp;
-    IoPool & io;
+    Pool & pool;
     const GgufTensor * t;
-    int n_cols = 0, n_tok = 0;
+    int n_cols = 0;
     size_t row_bytes = 0;
-    std::vector<u32> ids;                         // [module][tok][col]
-    std::vector<u8> rows;                         // raw rows in the same order
+    struct Batch {
+        i64 pos0 = 0;
+        int n = 0;                                // 0 = none, or its start failed half-way
+        std::vector<int> hist;                    // the tokens it was started for
+        std::vector<u32> ids;                     // [module][tok][col]
+        std::vector<u8> rows;                     // raw rows in the same order
+        std::vector<u32> from;                    // where the row of each lies in rows: what comes again is read once
+        std::vector<u32> miss;                    // rows on their way from disk, sorted by module
+        std::vector<std::unique_ptr<IoPool::Group>> grp;      // [module]
+    } two[2];
+    int now = 0;                                  // the one that get() reads; the other may be the next
     std::vector<u32> tag;                         // direct-mapped cache of raw rows
+    std::vector<u32> seen;                        // finds rows of the batch that are on their way already
     std::vector<u8> cache;
-    std::vector<u32> miss;                        // rows on their way from disk, sorted by module
-    std::vector<std::unique_ptr<IoPool::Group>> grp;      // [module]
+    std::unique_ptr<IoPool> io;                   // the last member: its threads end before what they write to goes
+    void begin(Batch & b, const int * hist, i64 pos0, int n, bool urgent);
+    void retire(Batch & b);
 };

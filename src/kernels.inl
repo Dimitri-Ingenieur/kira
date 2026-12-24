@@ -65,7 +65,8 @@ struct SinkMv {   // running sum of weight * x
     DEV void f1(int j, float v) { acc = fma_(v, x[j], acc); }
 };
 // Unpacked weights for many tokens: 64 rows x 16 columns of fp16 and one float scale per row.  The fp16 hold the small
-// integers of the format (or the significant bits of floats), so nothing is rounded.
+// integers of the format (or the significant bits of floats), so nothing is rounded.  Always four rows of columns 0-7, then the
+// same rows of columns 8-15: a store of all lanes fills whole pieces of 64 bytes (NVIDIA takes 1.5 times as long for halves of 32).
 constexpr int UNP = 576;   // words per piece: 512 weights + 64 scales
 struct SinkF16 {
     uk * out;     // piece 0 of this block
@@ -76,10 +77,10 @@ struct SinkF16 {
     DEV void init() {}
     DEV void begin(float v) { d = v; }
     DEV void put(int j) {   // whole pieces of 16 bytes: single words would keep the memory busy three times as long
-        uk * o = out + (j >> 4) * UNP + row * 8;
+        uk * o = out + (j >> 4) * UNP + (row >> 2) * 32 + (row & 3) * 4;
         const v4u a = {h[0], h[1], h[2], h[3]}, c = {h[4], h[5], h[6], h[7]};
         st4(o, a);
-        st4(o + 4, c);
+        st4(o + 16, c);
     }
     DEV void q4(int j, uk w, float s) {
         const int i = (j & 15) >> 1;
@@ -1051,7 +1052,7 @@ template <int TG, int CB> KERNEL(64) void k_gemm(GemmArgs a) {
             float m[TG];
             UNROLL(4) for (int t = 0; t < TG; t++) m[t] = 0;
             UNROLL(8) for (int k = 0; k < 8; k++) {
-                const auto d = v[b][r >> 3][8 * (r & 7) + k];
+                const auto d = v[b][r >> 3][32 * (r >> 2 & 1) + 16 * (k >> 2) + 4 * (r & 3) + (k & 3)];
                 UNROLL(4) for (int t = 0; t < TG; t++) m[t] = DOT2(d, z[b][t][k], m[t]);
             }
             const float f = as_f(s[b][r]);
@@ -1096,6 +1097,19 @@ KERNEL(64) void k_add(AddArgs a) {   // 64 lanes, 4096 floats per group
             if (p + 4 > a.n) continue;
             UNROLL(4) for (int k = 0; k < 4; k++) y[i][k] = as_u(as_f(y[i][k]) + (a.b ? as_f(u[i][k]) + as_f(v[i][k]) : as_f(u[i][k])));
             st4(a.y + p, y[i]);
+        }
+    }
+}
+KERNEL(128) void k_rows(RowsArgs a) {   // group = row
+    const float * x = a.x + (size_t) (a.from ? a.from[GID] : GID) * a.D;
+    float * y = a.y + (size_t) (a.to ? a.to[GID] : GID) * a.D;
+    for (int b = 4 * TID; b < a.D; b += 5 * 512) {
+        v4u v[5], u[5];
+        UNROLL(5) for (int k = 0; k < 5; k++) { const int d = b + 512 * k < a.D ? b + 512 * k : b; v[k] = ld4(x + d); if (a.add) u[k] = ld4(y + d); }
+        UNROLL(5) for (int k = 0; k < 5; k++) {
+            if (b + 512 * k >= a.D) continue;
+            if (a.add) UNROLL(4) for (int i = 0; i < 4; i++) v[k][i] = as_u(as_f(u[k][i]) + as_f(v[k][i]));
+            st4(y + b + 512 * k, v[k]);
         }
     }
 }

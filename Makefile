@@ -53,11 +53,14 @@ build/gpu_hip.o: src/gpu_hip.cpp build/config
 	$(HIPCXX) $(HIPFLAGS) $(WITH) -MMD -MP -c $< -o $@
 
 # ---- NVIDIA: PTX, which the driver translates for the card when kira starts
+# Twice: for all cards, and for those from Ampere on (sm_80), whose tensor cores multiply matrices.
 CUDAARCH ?= sm_60
-build/kernels.ptx: src/gpu_cuda_kernels.cpp build/config
+build/kernels.ptx: PTXARCH := $(CUDAARCH)
+build/kernels80.ptx: PTXARCH := sm_80 --cuda-feature=+ptx70
+build/kernels.ptx build/kernels80.ptx: src/gpu_cuda_kernels.cpp build/config
 	@$(CUDACXX) --print-targets 2>/dev/null | grep -q nvptx64 || { echo "$(CUDACXX) is not a clang that knows NVIDIA cards. Is clang installed? (make CUDACXX=/path/to/clang++, or CUDA=no to build without NVIDIA)"; exit 1; }
-	$(CUDACXX) -x cuda --cuda-device-only -nocudainc -nocudalib --cuda-gpu-arch=$(CUDAARCH) -std=c++17 -O3 -Wall -MMD -MP -MF build/kernels.d -MT $@ -S $< -o $@
-build/gpu_cuda.o: src/gpu_cuda.cpp build/kernels.ptx build/config
+	$(CUDACXX) -x cuda --cuda-device-only -nocudainc -nocudalib --cuda-gpu-arch=$(PTXARCH) -std=c++17 -O3 -Wall -MMD -MP -MF $(@:.ptx=.d) -MT $@ -S $< -o $@
+build/gpu_cuda.o: src/gpu_cuda.cpp build/kernels.ptx build/kernels80.ptx build/config
 	$(CXX) $(FLAGS) $(WITH) -MMD -MP -c $< -o $@
 
 # ---- everything else

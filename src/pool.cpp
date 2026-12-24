@@ -9,12 +9,12 @@
 #include <sched.h>
 #include <set>
 #include <spawn.h>
-#include <sstream>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 
 static std::string slurp(const std::string & p) {
@@ -150,16 +150,6 @@ void Pool::run(Fn f, void * a) {
     f(a, 0);
     while (left.load(std::memory_order_acquire)) cpu_relax();
 }
-void Pool::barrier() {
-    if (n == 1) return;
-    const u32 g = bar_gen.load(std::memory_order_relaxed);
-    if (bar_in.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
-        bar_in.store(0, std::memory_order_relaxed);
-        bar_gen.store(g + 1, std::memory_order_release);
-    } else {
-        while (bar_gen.load(std::memory_order_acquire) == g) cpu_relax();
-    }
-}
 
 size_t huge_page() {
     static const size_t n = strtoull(slurp("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size").c_str(), nullptr, 10);
@@ -181,26 +171,42 @@ void * numa_alloc(size_t bytes, int node) {
     return p;
 }
 void numa_release(void * p, size_t bytes) { if (p) munmap(p, round_up(bytes, 2u << 20)); }
-static i64 huge_ready(int node) {                 // free huge pages on the node (-1: on all of them)
-    std::istringstream in(slurp("/proc/buddyinfo"));            // Node 0, zone Normal, free blocks of 4 KB, 8 KB, 16 KB ...
-    const int large = __builtin_ctzll(huge_page() / (size_t) sysconf(_SC_PAGESIZE));
-    i64 n = 0, v = 0;
-    bool known = false;
-    for (std::string l, w, zone; std::getline(in, l);) {
-        std::istringstream f(l);
-        int nd = 0;
-        char comma = 0;
-        f >> w >> nd >> comma >> w >> zone;
-        if ((node >= 0 && nd != node) || (zone != "Normal" && zone != "Movable")) continue;
-        for (int order = 0; f >> v; order++) if (order >= large) { n += v << (order - large); known = true; }
+void HugePages::take(void * p, size_t bytes, int node, bool hurry) {
+    const size_t H = huge_page(), page = (size_t) sysconf(_SC_PAGESIZE);
+    const double end = now_s() + (double) bytes / (hurry ? 2.5e9 : 2.5e8);       // usual are 10 GB/s, with small pages 4
+    size_t o = 0;
+    if (hurry && wait) wait--;
+    else {
+        for (; o < bytes && now_s() < end; o += H) {
+            u8 * q = (u8 *) p + o, last = 0;
+            *(volatile u8 *) q = 0;
+            int at = node;
+            if (node >= 0) syscall(SYS_get_mempolicy, &at, nullptr, 0ul, q, 3ul /* MPOL_F_NODE | MPOL_F_ADDR */);
+            if (at != node) { madvise(q, vmin(H, bytes - o), MADV_DONTNEED); break; }    // small ones of the own node are better
+            if (mincore(q + H - page, page, &last) || !(last & 1)) small += vmin(H, bytes - o);
+        }
+        skip = o < bytes ? vmin(2 * skip + 1, 1023) : 0;
+        wait = skip;
     }
-    return known ? n : (i64) 1 << 40;
+    if (o >= bytes) return;
+    madvise((u8 *) p + o, bytes - o, MADV_NOHUGEPAGE);
+    small += bytes - o;
 }
-bool numa_prepare(void * p, size_t bytes, int node) {
-    const size_t spare = (size_t) 1 << 30;        // for others, and for pieces that were prepared but not touched yet
-    if (huge_ready(node) >= (i64) ((spare + bytes) / huge_page())) return true;
-    madvise(p, bytes, MADV_NOHUGEPAGE);
-    return false;
+void make_room(size_t bytes) {
+    void * const m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) return;
+    madvise(m, bytes, MADV_NOHUGEPAGE);
+    std::atomic<size_t> next{0};
+    auto touch = [&] {
+        const size_t page = (size_t) sysconf(_SC_PAGESIZE), piece = (size_t) 16 << 20;
+        for (size_t o; (o = next.fetch_add(piece)) < bytes;) for (size_t i = o; i < vmin(o + piece, bytes); i += page) ((volatile u8 *) m)[i] = 0;
+    };
+    std::vector<std::thread> t;
+    t.reserve(7);
+    try { while (t.size() < 7) t.emplace_back(touch); } catch (const std::system_error &) {}      // fewer do it, too
+    touch();
+    for (auto & x : t) x.join();
+    munmap(m, bytes);
 }
 
 size_t huge_bytes(const void * p, size_t bytes) {

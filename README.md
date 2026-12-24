@@ -15,8 +15,8 @@ llama.cpp, no PyTorch: C++17 with its own kernels for the CPU and for AMD and NV
 
 | | |
 |---|---|
-| GPU | AMD with ROCm, or NVIDIA from the GTX 10 series on (sm_60) with the driver alone |
-| CPU | x86-64 or 64-bit ARM; AVX2, FMA and F16C are much faster than anything less |
+| GPU | AMD with ROCm, or NVIDIA from the GTX 10 series on (sm_60) with the driver alone; from sm_80 on the tensor cores multiply the matrices of prompts |
+| CPU | x86-64 or 64-bit ARM; AVX2, FMA and F16C are much faster than anything less, GFNI with AVX-VNNI or AVX-512 VNNI is used, too |
 | Memory | about 11 GB of VRAM before the first expert; beyond that, the more VRAM and RAM the faster |
 | Disk | an NVMe SSD for the model: the Engram tables and the least used experts are read from it while the model runs |
 | System | Linux, g++ and make; the ROCm compiler for AMD, a clang with the target nvptx64 for NVIDIA (no CUDA SDK) |
@@ -26,8 +26,8 @@ What has been tried:
 | | with the real model | only with the small test models |
 |---|---|---|
 | AMD | Instinct MI50 (gfx906), ROCm 6.3.3 | |
-| NVIDIA | | Quadro P2000 (sm_61) |
-| CPU | x86-64 with AVX2 | SSE2, SSSE3 and AVX; ARM in an emulator |
+| NVIDIA | RTX PRO 6000 Blackwell (sm_120) | Quadro P2000 (sm_61) |
+| CPU | x86-64 with AVX2, also with GFNI and AVX-VNNI | SSE2, SSSE3 and AVX; ARM in an emulator |
 
 Other AMD cards (`make GPU="gfx1100 gfx90a"`, for example) compile but have not been run. `kira selftest` tells whether a
 card computes correctly.
@@ -128,6 +128,18 @@ it edited the code at 6.2 tokens/s.
 The first answer about a new subject is slower, 14 to 20 tokens/s, until its experts have moved to VRAM. Without any
 statistics, at the very first start, it was 8 tokens/s.
 
+On an RTX PRO 6000 Blackwell, limited to 300 W, with an i9-14900K and 125 GB of RAM all experts fit into memory. Measured
+without the server, right after the start:
+
+| Prompt | |
+|---|---|
+| 512 tokens | 500 tokens/s |
+| 2048 tokens | 1250 tokens/s |
+| 4096 tokens | 1870 tokens/s |
+| 8192 tokens | 2360 tokens/s |
+
+One token at a time, without guesses, the first answer came at 65 tokens/s, later ones about the same subject at 80.
+
 ## Correctness
 
 | Checked | Result |
@@ -150,7 +162,8 @@ statistics, at the very first start, it was 8 tokens/s.
   forward, and on the GPU each of the 64 lanes of a wave owns a row. Both use the same bytes, so a move is a copy.
 - **CPU:** kernels with 8-bit activations, written once over `src/simd.h`; each NUMA node computes its share of the rows from its own RAM.
 - **Prompts:** in each layer the GPU takes the experts with the most tokens and the CPU those with the fewest, until they
-  meet. The upper layers compute only the tokens that the result depends on, which is exact.
+  meet. While the GPU computes the attention, the experts that the next layer will probably need are already on their way.
+  The upper layers compute only the tokens that the result depends on, which is exact.
 - **Engram** (tables on the SSD) is read while the GPU is already computing.
 - **Conversations** continue from the last position they share with an earlier prompt; a few of them stay in RAM while others
   are being answered.
@@ -168,7 +181,8 @@ statistics, at the very first start, it was 8 tokens/s.
 - `hipMalloc failed`: try `--vram-keep-gb 1.5`. Process killed by the system: `--ram-keep-gb 12`.
 - The self test reports `WRONG`: the table names the kernel. Please attach the output to the issue.
 - The text makes no sense although the self test passes: try `--no-swap --no-stream`, then `KIRA_CPU_EXACT=1` (computes the
-  experts in RAM with floats, very slow). What helps shows where the error is.
+  experts in RAM with floats, very slow), on NVIDIA also `KIRA_CUDA_ARCH=60` (the kernels for older cards). What helps shows
+  where the error is.
 
 ## Not included
 
@@ -183,7 +197,7 @@ Speculative decoding with a draft model, several requests at once, enforced JSON
 | `src/vision.*`, `src/picture.*` | vision encoder; reading and scaling of pictures |
 | `src/writer.*`, `src/sampler.*` | writing the answer, guesses |
 | `src/cpu_kernels.*`, `src/simd.h`, `src/cpu_moe.*`, `src/pool.*` | CPU part |
-| `src/kernels.inl`, `src/kernel_args.h`, `src/dispatch.inl` | GPU kernels |
+| `src/kernels.inl`, `src/kernels80.inl`, `src/kernel_args.h`, `src/dispatch.inl` | GPU kernels; those in the second file only for NVIDIA from sm_80 on |
 | `src/gpu.*`, `src/gpu_hip.cpp`, `src/gpu_cuda*.cpp`, `src/gpu_emu.cpp` | GPU runtimes: AMD, NVIDIA and the emulation on the CPU |
 | `src/gguf.*`, `src/quant.*`, `src/layout.h` | files and weight formats |
 | `src/tokenizer.*`, `src/chat.*`, `src/server.*`, `src/json.*`, `src/main.cpp` | text, API, command line |

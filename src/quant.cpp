@@ -174,7 +174,10 @@ void pack_expert_panel(int type, const u8 * rows, int nb, u8 * dst) {
         for (int b = 0; b < nb; b++, dst += pk_block(type))
             for (int r = 0; r < 64; r++) {
                 const u8 * s = rows + (size_t) r * rb + (size_t) b * 8 * 17;
-                for (int k = 0; k < 8; k++) { memcpy(dst + r * G + 16 * k, s + 17 * k + 1, 16); dst[64 * G + r * T + k] = s[17 * k]; }
+                for (int k = 0; k < 8; k++) {
+                    memcpy(dst + r * G + 16 * k, s + 17 * k + 1, 16);
+                    dst[64 * G + r * T + k] = vmax<u8>(s[17 * k], 1);       // zeros may have the exponent 0, of which the kernels would make infinity
+                }
             }
         return;
     }

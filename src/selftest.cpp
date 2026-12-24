@@ -11,7 +11,7 @@
 #include <thread>
 #include <unistd.h>
 
-static const char * NAMES[KN_COUNT] = {"matvec", "gate_up", "down", "act", "hc_post", "hc_fin", "engram", "prep", "comp1", "comp2", "score", "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "embed", "vnorm", "vqkv", "vattn"};
+static const char * NAMES[KN_COUNT] = {"matvec", "gate_up", "down", "act", "hc_post", "hc_fin", "engram", "prep", "comp1", "comp2", "score", "topk", "attn_p", "attn_v", "deq", "gather", "gemm", "rope", "fill", "add", "rows", "embed", "vnorm", "vqkv", "vattn"};
 static size_t args_size(KernelId k, int type, bool il) {
     size_t r = 0;
 #define GO(K, A) r = sizeof(A)
@@ -50,6 +50,7 @@ ADDRESSES(GemmArgs, AT(w), AT(w2), AT(x), AT(y), AT(y2), AT(tok), AT(tw))
 ADDRESSES(RopeArgs, AT(q), AT(rope))
 ADDRESSES(FillArgs, AT(p))
 ADDRESSES(AddArgs, AT(y), AT(a), AT(b))
+ADDRESSES(RowsArgs, AT(y), AT(x), AT(to), AT(from))
 ADDRESSES(EmbedArgs, AT(e), AT(X))
 ADDRESSES(VNormArgs, AT(x), AT(add), AT(bias), AT(w), AT(y))
 ADDRESSES(VQkvArgs, AT(qkv), AT(bias), AT(rope), AT(q), AT(k), AT(v))
@@ -161,6 +162,7 @@ public:
     bool real() const override { return real_->real(); }
     size_t mem_free() override { return real_->mem_free(); }
     int waves() const override { return real_->waves(); }
+    bool tensor_cores() const override { return real_->tensor_cores(); }
     void * alloc(size_t n) override { return add(n, false); }
     void release(void * p) override { drop(p); }
     void * alloc_host(size_t n) override { return add(n, true); }
@@ -351,7 +353,7 @@ static void measure(Gpu & g) {
         d.a = act; d.y = yd; d.a_stride = 2304; d.y_stride = 5120; d.nw = g.waves_for(d.panels, 12);
         const double tg = timed(64, [&] { g.run(KN_GATEUP, (u32) (K * a.panels), (u32) (128 * a.nw), a, ty, false); g.run(KN_DOWN, (u32) d.panels, (u32) (64 * d.nw), d, ty, false); });
         double tc = 0;
-        const auto once = [&] { const double t = now_s(); cpu.set_input(x.data(), 1, 5120); cpu.run(j, K, y.data(), 1, true); return now_s() - t; };
+        const auto once = [&] { const double t = now_s(); cpu.reserve(1, 5120); cpu.set_input(x.data(), 0, 1); cpu.run(j, K, y.data(), 0, 1); return now_s() - t; };
         for (const double t = now_s(); now_s() - t < 0.15;) (void) once();      // the cores need a moment to reach their clock
         for (int r = 0; r < 16; r++) tc += once() / 16;
         printf("    %-8s %6.2f MB       %9.1f %9.1f\n", type_name(ty), (double) geo.bytes() / 1e6, tg / K * 1e6, tc / K * 1e6);

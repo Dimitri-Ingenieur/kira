@@ -31,25 +31,41 @@ void ExpertGeom::pack(const u8 * gate, const u8 * up, const u8 * down, u8 * cons
     put(ty_down, down, nb_ff, ppd, off_down);
 }
 
-void CpuMoe::set_input(const float * x, int n_rows, int d) {
+void CpuMoe::reserve(int n_rows, int d) {
     n_embd = d;
     nb = d / 256;
-    if (exact) { xf.assign(x, x + (size_t) n_rows * (size_t) d); return; }
-    if (xq.size() < (size_t) n_rows * (size_t) d) { xq.resize((size_t) n_rows * (size_t) d); xs.resize((size_t) n_rows * (size_t) nb); }
-    auto one = [&](int r) { act_quantize(x + (size_t) r * (size_t) d, d, &xq[(size_t) r * (size_t) d], &xs[(size_t) r * (size_t) nb]); };
-    if (n_rows < 8) { for (int r = 0; r < n_rows; r++) one(r); return; }
-    std::atomic<int> next{0};
-    pool.each([&](int) { for (int r; (r = next.fetch_add(4)) < n_rows;) for (int i = r; i < vmin(r + 4, n_rows); i++) one(i); });
+    const size_t n = (size_t) n_rows * (size_t) d;
+    if (exact ? xf.size() < n : xq.size() < n) { if (exact) xf.resize(n); else { xq.resize(n); xs.resize((size_t) n_rows * (size_t) nb); } }
+}
+void CpuMoe::set_input(const float * x, int r0, int r1) {
+    const size_t d = (size_t) n_embd;
+    auto one = [&](int r) {
+        const float * v = x + (size_t) r * d;
+        if (exact) memcpy(&xf[(size_t) r * d], v, d * sizeof(float));
+        else act_quantize(v, n_embd, &xq[(size_t) r * d], &xs[(size_t) r * (size_t) nb]);
+    };
+    if (r1 - r0 < 8) { for (int r = r0; r < r1; r++) one(r); return; }
+    std::atomic<int> next{r0};
+    pool.each([&](int) { for (int r; (r = next.fetch_add(4)) < r1;) for (int i = r; i < vmin(r + 4, r1); i++) one(i); });
 }
 
-void CpuMoe::run(const CpuJob * jobs, int K, float * out, int n_rows, bool zero) {
-    if (!K) {
-        if (zero) memset(out, 0, (size_t) n_rows * (size_t) n_embd * sizeof(float));
-        return;
+// How n panels are given to the threads: one by one, but the last ones, half as many as there are threads, in quarters.  Then all
+// threads finish at about the same time, although some cores are twice as fast as others.
+struct Pieces {
+    int whole, count;
+    Pieces(int n, int threads) : whole(n - vmin(n, threads / 2)), count(4 * n - 3 * whole) {}
+    int get(int i, int & r0, int & r1) const {              // piece i is the rows r0 to r1 - 1 of the panel returned
+        const int q = i - whole;
+        r0 = q < 0 ? 0 : q % 4 * 16;
+        r1 = q < 0 ? 64 : r0 + 16;
+        return q < 0 ? i : whole + q / 4;
     }
-    if (exact) {
-        if (zero) memset(out, 0, (size_t) n_rows * (size_t) n_embd * sizeof(float));
-        run_exact(jobs, K, out);
+};
+
+void CpuMoe::run(const CpuJob * jobs, int K, float * out, int z0, int z1) {
+    if (!K || exact) {
+        if (z1 > z0) memset(out + (size_t) z0 * (size_t) n_embd, 0, (size_t) (z1 - z0) * (size_t) n_embd * sizeof(float));
+        if (K) run_exact(jobs, K, out);
         return;
     }
     const ExpertGeom & g0 = *jobs[0].g;
@@ -57,68 +73,73 @@ void CpuMoe::run(const CpuJob * jobs, int K, float * out, int n_rows, bool zero)
     base.resize((size_t) K);
     size_t rows = 0;
     for (int k = 0; k < K; k++) { base[(size_t) k] = rows; rows += (size_t) jobs[k].n_tok; }
-    act.resize(rows * (size_t) nff * 4);
+    for (AlignedBuf & a : act) a.resize(rows * (size_t) nff * 4);
     aq.resize(rows * (size_t) nff);
     as.resize(rows * (size_t) nbf * 4);
-    float * const A = (float *) act.p, * const S = (float *) as.p;
+    float * const A[2] = {(float *) act[0].p, (float *) act[1].p}, * const S = (float *) as.p;
     int8_t * const Q = (int8_t *) aq.p;
     if (n_cnt < (size_t) (K * nbf)) { n_cnt = (size_t) (K * nbf); cnt.reset(new std::atomic<int>[n_cnt]); }
-    for (int i = 0; i < K * nbf; i++) cnt[(size_t) i].store(4, std::memory_order_relaxed);
+    for (int i = 0; i < K * nbf; i++) cnt[(size_t) i].store(2 * 256 + 1, std::memory_order_relaxed);
     for (int p = 0; p < P; p++) { c1[p].v.store(0, std::memory_order_relaxed); c2[p].v.store(0, std::memory_order_relaxed); }
+    const Pieces first(2 * K * g0.ppf, pool.size() / P), second(g0.ppd, pool.size() / P);
 
     pool.each([&](int tid) {
         const int home = pool.node(tid) % P;
-        alignas(32) float G[4][64], U[4][64];
-        float * gp[4] = {G[0], G[1], G[2], G[3]}, * up[4] = {U[0], U[1], U[2], U[3]};
-        const int8_t * q[4];
-        const float * s[4];
+        alignas(32) float D[8][64];
+        float * y[8];
+        const int8_t * q[8];
+        const float * s[8];
+        int r0, r1;
         for (int o = 0; o < P; o++) {                       // own node first, then help the others
             const int part = (home + o) % P;
-            const int n = K * g0.ppf;
-            for (int i; (i = c1[part].v.fetch_add(1, std::memory_order_relaxed)) < n;) {
-                const int k = i / g0.ppf, p = i % g0.ppf, row = (part * g0.ppf + p) * 64;
+            for (int i; (i = c1[part].v.fetch_add(1, std::memory_order_relaxed)) < first.count;) {      // gate and up in turn
+                const int n = first.get(i, r0, r1), up = n % 2, k = n / (2 * g0.ppf), p = n / 2 % g0.ppf, row = (part * g0.ppf + p) * 64, b = row / 256;
                 const CpuJob & j = jobs[k];
                 const ExpertGeom & g = *j.g;
-                const u8 * pg = j.part[part] + (size_t) (p * g.nb_in) * (size_t) pk_block(g.ty_gate);
-                const u8 * pu = j.part[part] + g.off_up + (size_t) (p * g.nb_in) * (size_t) pk_block(g.ty_up);
-                for (int t = 0; t < j.n_tok; t += 4) {
-                    const int T = vmin(4, j.n_tok - t);
-                    for (int c = 0; c < T; c++) { q[c] = &xq[(size_t) j.tok[t + c] * (size_t) d]; s[c] = &xs[(size_t) j.tok[t + c] * (size_t) nb]; }
-                    panel_fn(g.ty_gate, T)(pg, g.nb_in, q, s, gp);
-                    panel_fn(g.ty_up, T)(pu, g.nb_in, q, s, up);
-                    for (int c = 0; c < T; c++) swiglu_clamp(G[c], U[c], lim, 64, A + (base[(size_t) k] + (size_t) (t + c)) * (size_t) nff + row);
+                const int ty = up ? g.ty_up : g.ty_gate;
+                const u8 * w = j.part[part] + (up ? g.off_up : 0) + (size_t) (p * g.nb_in) * (size_t) pk_block(ty);
+                for (int t = 0; t < j.n_tok; t += 8) {
+                    const int T = vmin(8, j.n_tok - t);
+                    for (int c = 0; c < T; c++) {
+                        q[c] = &xq[(size_t) j.tok[t + c] * (size_t) d];
+                        s[c] = &xs[(size_t) j.tok[t + c] * (size_t) nb];
+                        y[c] = A[up] + (base[(size_t) k] + (size_t) (t + c)) * (size_t) nff + row;
+                    }
+                    panel_fn(ty, T)(w, g.nb_in, r0, r1, q, s, y, nullptr);
                 }
                 // whoever completes a block of 256 activations quantises it
-                const int b = row / 256;
-                if (cnt[(size_t) (k * nbf + b)].fetch_sub(1, std::memory_order_acq_rel) == 1)
-                    for (int t = 0; t < j.n_tok; t++) {
-                        const size_t r = base[(size_t) k] + (size_t) t;
-                        act_quantize(A + r * (size_t) nff + 256 * b, 256, Q + r * (size_t) nff + 256 * b, S + r * (size_t) nbf + b);
-                    }
+                std::atomic<int> & missing = cnt[(size_t) (k * nbf + b)];
+                if (missing.fetch_sub(r1 - r0, std::memory_order_acq_rel) - (r1 - r0) > 1) continue;
+                for (size_t r = base[(size_t) k]; r < base[(size_t) k] + (size_t) j.n_tok; r++) {
+                    float * a = A[0] + r * (size_t) nff + 256 * b;
+                    swiglu_clamp(a, A[1] + r * (size_t) nff + 256 * b, lim, 256, a);
+                    act_quantize(a, 256, Q + r * (size_t) nff + 256 * b, S + r * (size_t) nbf + b);
+                }
+                missing.store(0, std::memory_order_release);
             }
         }
-        pool.barrier();
-        for (int o = 0; o < P; o++) {
+        for (int c = 0; c < 8; c++) y[c] = D[c];
+        for (int o = 0; o < P; o++) {                       // down: by now somebody works on the last activations, for which its kernels wait
             const int part = (home + o) % P;
-            for (int p; (p = c2[part].v.fetch_add(1, std::memory_order_relaxed)) < g0.ppd;) {
-                const int row = (part * g0.ppd + p) * 64;
-                if (zero) for (int r = 0; r < n_rows; r++) memset(out + (size_t) r * (size_t) d + row, 0, 64 * sizeof(float));
+            for (int i; (i = c2[part].v.fetch_add(1, std::memory_order_relaxed)) < second.count;) {
+                const int p = second.get(i, r0, r1), row = (part * g0.ppd + p) * 64;
+                for (int r = z0; r < z1; r++) memset(out + (size_t) r * (size_t) d + row + r0, 0, (size_t) (r1 - r0) * sizeof(float));
                 for (int k = 0; k < K; k++) {
                     const CpuJob & j = jobs[k];
                     const ExpertGeom & g = *j.g;
                     const u8 * pd = j.part[part] + g.off_down + (size_t) (p * g.nb_ff) * (size_t) pk_block(g.ty_down);
-                    for (int t = 0; t < j.n_tok; t += 4) {
-                        const int T = vmin(4, j.n_tok - t);
+                    for (int t = 0; t < j.n_tok; t += 8) {
+                        const int T = vmin(8, j.n_tok - t);
                         for (int c = 0; c < T; c++) {
                             const size_t r = base[(size_t) k] + (size_t) (t + c);
                             q[c] = Q + r * (size_t) nff;
                             s[c] = S + r * (size_t) nbf;
                         }
-                        panel_fn(g.ty_down, T)(pd, g.nb_ff, q, s, gp);
+                        panel_fn(g.ty_down, T)(pd, g.nb_ff, r0, r1, q, s, y, &cnt[(size_t) (k * nbf)]);
                         for (int c = 0; c < T; c++) {
-                            float * y = out + (size_t) j.tok[t + c] * (size_t) d + row;
+                            float * z = out + (size_t) j.tok[t + c] * (size_t) d + row;
                             const Vf w = f_set(j.w[t + c]);
-                            for (int r = 0; r < 64; r += 8) f_store(y + r, f_fma(w, f_load(G[c] + r), f_load(y + r)));
+                            for (int r = r0; r < r1; r += 8) f_store(z + r, f_fma(w, f_load(D[c] + r), f_load(z + r)));
                         }
                     }
                 }

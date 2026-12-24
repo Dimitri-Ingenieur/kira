@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 
@@ -534,7 +535,12 @@ int serve(Engine & e, const Tokenizer & t, const ServerOptions & o, int s) {
             if (sv.conns.load() >= 256) { close(c); continue; }
             sv.conns++;
             { std::lock_guard<std::mutex> l(sv.fm); sv.fds.insert(c); }
-            std::thread([&sv, c] { sv.handle(c); sv.conns--; }).detach();
+            try { std::thread([&sv, c] { sv.handle(c); sv.conns--; }).detach(); }
+            catch (const std::system_error &) {   // the system allows no more threads
+                { std::lock_guard<std::mutex> l(sv.fm); sv.fds.erase(c); }
+                close(c);
+                sv.conns--;
+            }
         }
         close(s);
     });

@@ -7,35 +7,46 @@
 #include <random>
 #include <vector>
 
-// One block with all scales 1: the eight sums of a row are integers and have to be the same on every CPU.  The first row holds
-// the largest weights, so with activations of 127 it shows sums that do not fit.
-static bool same_integers(int ty, std::mt19937 & rng) {
+// Calls a kernel as CpuMoe does: for the whole panel or for quarters of it.
+static void whole(int ty, int T, const u8 * p, int nb, const int8_t * const * xq, const float * const * xs, float * const * op) {
+    const int step = T % 2 ? 64 : 16;
+    for (int r = 0; r < 64; r += step) panel_fn(ty, T)(p, nb, r, r + step, xq, xs, op, nullptr);
+}
+
+// One block with all scales 1: the sums of a row are integers and have to be right to the last digit.  Only at the end eight of them are
+// added up as floats, and there are two ways to share the products among these eight: a kernel takes 32 or 64 at a time.  The first row
+// holds the largest weights, so with activations of 127 it shows sums that do not fit.  far: MXFP4 with exponents that lie far apart.
+static bool same_integers(int ty, std::mt19937 & rng, bool far) {
     const size_t rb = (size_t) (256 / type_block(ty)) * (size_t) type_bytes(ty);
     std::vector<u8> raw(rb * 64);
     for (size_t i = 0; i < raw.size(); i++) raw[i] = i < rb ? 255 : (u8) rng();
     for (size_t i = 0; i < raw.size(); i += (size_t) type_bytes(ty)) {
-        if (ty == VT_MXFP4) raw[i] = 128;
+        if (ty == VT_MXFP4) raw[i] = (u8) (128 + (far ? i / rb % 2 * 15 : 0));
         else { raw[i] = 0; raw[i + 1] = 0x3c; }
     }
+    if (ty == VT_MXFP4) memset(&raw[3 * rb + 17], 0, 17);                 // zeros without an exponent
     AlignedBuf pk((size_t) pk_block(ty));
     pack_expert_panel(ty, raw.data(), 1, pk.p);
     const float k = ty == VT_MXFP4 || ty == VT_IQ3_S ? 1.f : ty == VT_IQ3_XXS ? 4.f : 8.f;       // makes integers of the weights
-    int8_t q[4][256]; const int8_t * xq[4]; const float * xs[4]; float o[4][64], * op[4];
-    for (int t = 0; t < 4; t++) {
+    int8_t q[8][256]; const int8_t * xq[8]; const float * xs[8]; float o[8][64], * op[8];
+    for (int t = 0; t < 8; t++) {
         for (auto & v : q[t]) v = (int8_t) (t == 0 ? -127 : t == 1 ? 127 : (int) (rng() % 255) - 127);
         xq[t] = q[t]; xs[t] = &k; op[t] = o[t];
     }
     bool ok = true;
-    for (int T = 1; T <= 4; T++) {
-        panel_fn(ty, T)(pk.p, 1, xq, xs, op);
+    for (int T = 1; T <= 8; T++) {
+        whole(ty, T, pk.p, 1, xq, xs, op);
         for (int r = 0; r < 64; r++) {
             float w[256];
             dequant_row(ty, raw.data() + (size_t) r * rb, w, 256);
             for (int t = 0; t < T; t++) {
-                float a[8] = {};
-                for (int c = 0; c < 256; c++) a[c % 32 / 4] += k * w[c] * (float) q[t][c];
-                ok &= o[t][r] == (ty == VT_MXFP4 ? ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
-                                                 : ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7])));
+                float a[2][8] = {};
+                for (int c = 0; c < 256; c++) for (int way = 0; way < 2; way++) a[way][way ? c % 32 / 16 * 4 + c / 32 % 2 * 2 + c % 16 / 8 : c % 32 / 4] += k * w[c] * (float) q[t][c];
+                auto sum = [&](const float * s) {
+                    return ty == VT_MXFP4 ? ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+                                          : ((s[0] + s[1]) + (s[2] + s[3])) + ((s[4] + s[5]) + (s[6] + s[7]));
+                };
+                ok &= o[t][r] == sum(a[0]) || o[t][r] == sum(a[1]);
             }
         }
     }
@@ -60,18 +71,18 @@ int main(int argc, char **) {
         pack_expert_panel(ty, raw.data(), nb, pk.p);
         std::vector<float> w(64 * (size_t) cols);
         for (int r = 0; r < 64; r++) dequant_row(ty, raw.data() + (size_t) r * rb, w.data() + r * cols, cols);
-        std::vector<float> x(4 * (size_t) cols), s(4 * nb);
-        std::vector<int8_t> q(4 * (size_t) cols);
+        std::vector<float> x(8 * (size_t) cols), s(8 * nb);
+        std::vector<int8_t> q(8 * (size_t) cols);
         std::normal_distribution<float> nd;
         for (auto & v : x) v = nd(rng) * 3;
-        const int8_t * xq[4]; const float * xs[4]; float o[4][64], * op[4];
-        for (int t = 0; t < 4; t++) {
+        const int8_t * xq[8]; const float * xs[8]; float o[8][64], * op[8];
+        for (int t = 0; t < 8; t++) {
             act_quantize(&x[(size_t) (t * cols)], cols, &q[(size_t) (t * cols)], &s[(size_t) (t * nb)]);
             xq[t] = &q[(size_t) (t * cols)]; xs[t] = &s[(size_t) (t * nb)]; op[t] = o[t];
         }
         double worst = 0, qerr = 0, qn = 0;
-        for (int T = 1; T <= 4; T++) {
-            panel_fn(ty, T)(pk.p, nb, xq, xs, op);
+        for (int T = 1; T <= 8; T++) {
+            whole(ty, T, pk.p, nb, xq, xs, op);
             for (int t = 0; t < T; t++) for (int r = 0; r < 64; r++) {
                 double e = 0, n = 0, f = 0;
                 for (int c = 0; c < cols; c++) {
@@ -82,7 +93,7 @@ int main(int argc, char **) {
                 qerr += (f - e) * (f - e); qn += f * f;
             }
         }
-        const bool same = same_integers(ty, rng);
+        const bool same = same_integers(ty, rng, false) && same_integers(ty, rng, true);
         if (worst > 1e-6 || !same) bad++;
         printf("%-8s error vs exact %.1e %s, integers %s, int8 activations alone cost %.2f%%", type_name(ty), worst, worst > 1e-6 ? "BAD" : "ok",
                same ? "ok" : "BAD", 100 * sqrt(qerr / qn));
@@ -90,14 +101,14 @@ int main(int argc, char **) {
             const int NB = 20, P = (int) (48e6 / (NB * pk_block(ty)));
             AlignedBuf big((size_t) P * NB * (size_t) pk_block(ty));
             for (size_t i = 0; i < big.n; i++) big.p[i] = pk.p[i % ((size_t) nb * (size_t) pk_block(ty))];
-            std::vector<int8_t> bq(4 * 5120); std::vector<float> bs(80, 0.01f);
+            std::vector<int8_t> bq(8 * 5120); std::vector<float> bs(160, 0.01f);
             for (auto & v : bq) v = (int8_t) ((int) (rng() % 255) - 127);
-            for (int t = 0; t < 4; t++) { xq[t] = &bq[(size_t) t * 5120]; xs[t] = &bs[(size_t) t * 20]; }
-            for (int T : {1, 4}) {
+            for (int t = 0; t < 8; t++) { xq[t] = &bq[(size_t) t * 5120]; xs[t] = &bs[(size_t) t * 20]; }
+            for (int T : {1, 4, 8}) {
                 double best = 1e9;
                 for (int rep = 0; rep < 4; rep++) {
                     double t0 = now_s();
-                    for (int p = 0; p < P; p++) panel_fn(ty, T)(big.p + (size_t) p * NB * (size_t) pk_block(ty), NB, xq, xs, op);
+                    for (int p = 0; p < P; p++) panel_fn(ty, T)(big.p + (size_t) p * NB * (size_t) pk_block(ty), NB, 0, 64, xq, xs, op, nullptr);
                     best = vmin(best, now_s() - t0);
                 }
                 const double gw = (double) P * NB * 64 * 256 / 1e9;

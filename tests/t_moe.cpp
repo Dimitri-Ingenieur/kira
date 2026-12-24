@@ -19,7 +19,9 @@ int main(int argc, char ** argv) {
     const int N = 11;
     std::vector<float> x((size_t) (N * D)), out((size_t) (N * D)), ref((size_t) (N * D));
     for (auto & v : x) v = nd(rng);
-    moe.set_input(x.data(), N, D);
+    moe.reserve(N, D);
+    moe.set_input(x.data(), 0, N / 2);                          // in two pieces
+    moe.set_input(x.data(), N / 2, N);
     for (int il = 0; il < NL; il++) for (int parts = 1; parts <= 4; parts *= 2) {
         const GgufTensor & tg = q.need(strf("blk.%d.ffn_gate_exps.weight", il)), & tu = q.need(strf("blk.%d.ffn_up_exps.weight", il)), & td = q.need(strf("blk.%d.ffn_down_exps.weight", il));
         ExpertGeom g = ExpertGeom::make(D, F, tg.type, tu.type, td.type, parts);
@@ -59,8 +61,8 @@ int main(int argc, char ** argv) {
             }
         }
         std::fill(out.begin(), out.end(), 7.f);
-        moe.run(jobs.data(), 2, out.data(), N, true);           // in two calls, the second adds
-        moe.run(jobs.data() + 2, K - 2, out.data(), N, false);
+        moe.run(jobs.data(), 2, out.data(), 0, N);           // in two calls, the second adds
+        moe.run(jobs.data() + 2, K - 2, out.data(), 0, 0);
         double e = 0, n = 0;
         for (size_t i = 0; i < out.size(); i++) { e += pow(out[i] - ref[i], 2); n += pow(ref[i], 2); }
         const double rel = sqrt(e / n);

@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 
+constexpr size_t KIRA_BRING = 2048;       // see Gpu::bring; what it reads and writes needs so many bytes of room, or a multiple
 constexpr int KIRA_LANES = 3;             // queues whose kernels run side by side
 enum Queue { Q_MAIN = 0, Q_SIDE1, Q_SIDE2, Q_UP, Q_DOWN, Q_COUNT };       // the last two only copy
 
@@ -54,6 +55,7 @@ public:
 
     virtual void profile(bool) {}                              // on: times every kernel, one after the other; off: prints the table
     virtual int  waves() const { return 240; }                 // waves of 64 lanes (or pairs of 32) that compute at the same time
+    virtual bool tensor_cores() const { return false; }        // matrix products are ten times as fast as without
     void on(Queue q) { at = q; }                               // where the next kernels go
 
     // starts `groups` work groups of `lanes` lanes
@@ -63,10 +65,20 @@ public:
     }
     u64 launches = 0;
 
+    // Rows of D floats, D a multiple of 4: y[to[i]] = or += x[from[i]]; without a list: 0, 1, 2 ...  All of it may lie in host memory.
+    // This is for what the next kernels wait for: a copy from the host has to wait itself while experts are on their way, up to 17 ms
+    // on an RTX PRO 6000, even for those that were sent off later.
+    void rows(float * y, const int * to, const float * x, const int * from, int n, int D, bool add = false) {
+        const RowsArgs a = {y, x, to, from, D, add};
+        run(KN_ROWS, (u32) n, 128, a);
+    }
+    void bring(void * y, const void * x, size_t bytes) { rows((float *) y, nullptr, (const float *) x, nullptr, (int) ((bytes + KIRA_BRING - 1) / KIRA_BRING), KIRA_BRING / 4); }    // whole pieces
+
     // waves per group so that `groups` groups keep the whole GPU busy
     int waves_for(int groups, int most) const { return vmin(most, vmax(1, (2 * waves() + groups - 1) / vmax(1, groups))); }
     void gather(const GatherArgs & a) { run(KN_GATHER, (u32) ((a.n_tok + 63) / 64 * ((a.cc + KIRA_GATHER_CC - 1) / KIRA_GATHER_CC)), 64, a); }
-    void gemm(const GemmArgs & a, int lanes = 1) {              // lanes: so many queues do the like at the same time
+    // lanes: so many queues do the like at the same time.  With tensor cores CudaGpu::launch takes groups of its own instead of these.
+    void gemm(const GemmArgs & a, int lanes = 1) {
         const int b = (a.n_tok + 63) / 64, per = a.panels * (64 / KIRA_GEMM_ROWS) * (a.w2 ? 2 : 1);
         int tg = 1;
         double best = 1e30;

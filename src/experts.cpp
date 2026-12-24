@@ -28,7 +28,7 @@ Experts::Experts(Gguf & g_, const HParams & h, Gpu & gp, Pool & pl, IoPool & i, 
             c = (int) cls.size();
             cls.emplace_back();
             cls.back().geo = ExpertGeom::make(h.D, h.n_ff, ty[0], ty[1], ty[2], (int) env_int("KIRA_PARTS", vmin(pool.n_nodes(), KIRA_MAXPART)));
-            cls.back().stride = round_up(cls.back().geo.part_bytes, 4096);
+            cls.back().stride = round_up(cls.back().geo.part_bytes, 16384);      // so 128 slots fill large pages, see lock_ram()
             max_bytes = vmax(max_bytes, cls.back().geo.bytes());
         }
         cls[(size_t) c].layers.push_back(il);
@@ -38,12 +38,13 @@ Experts::Experts(Gguf & g_, const HParams & h, Gpu & gp, Pool & pl, IoPool & i, 
     loc.resize((size_t) (h.n_layer * h.n_expert));
     use.resize(loc.size());
     pinned_step.assign(loc.size(), 0);
+    if (opt.stage <= 0) opt.stage = (int) vmin<size_t>(64, vmax<size_t>(10, gpu.mem_free() / 100 / max_bytes));
     stage = (u8 *) gpu.alloc((size_t) opt.stage * max_bytes);
     stage_ev.assign((size_t) opt.stage, 0);
     stage_busy.assign((size_t) opt.stage, false);
     bounce = (u8 *) gpu.alloc_host((size_t) (opt.bounce + SWAPS) * max_bytes);
-    n_lanes = (int) vmin<i64>(KIRA_LANES, vmax<i64>(1, env_int("KIRA_LANES", KIRA_LANES)));
-    few_most = opt.exact > 1 ? 1 << 30 : (int) env_int("KIRA_FEW", few_most);
+    n_lanes = (int) vmin<i64>(KIRA_LANES, vmax<i64>(1, env_int("KIRA_LANES", gpu.tensor_cores() ? 2 : KIRA_LANES)));
+    few_most = opt.exact > 1 ? 1 << 30 : (int) env_int("KIRA_FEW", gpu.tensor_cores() ? 4 : 24);
     for (int i = 0; i < n_lanes; i++) {
         lane[i].q = (Queue) (Q_MAIN + i);
         lane[i].act = (float *) gpu.alloc((size_t) KIRA_MAXJOB * (size_t) h.n_ff * 4);
@@ -58,7 +59,7 @@ Experts::Experts(Gguf & g_, const HParams & h, Gpu & gp, Pool & pl, IoPool & i, 
     }
 }
 Experts::~Experts() {
-    try { IoPool::wait(cold); settle(); } catch (...) {}
+    try { IoPool::wait(cold); settle(); gpu.finish(Q_UP); } catch (...) {}
     for (Swap & s : sw) IoPool::drain(s.io);
     for (auto & p : pins) gpu.unpin(p.first);
     for (auto & c : cls) {
@@ -67,7 +68,7 @@ Experts::~Experts() {
     }
     for (void * p : {(void *) stage, (void *) idx_dev, (void *) w_dev}) gpu.release(p);
     for (Lane & w : lane) for (void * p : {(void *) w.act, (void *) w.act2, (void *) w.unp, (void *) w.xp, (void *) w.ag, (void *) w.au, (void *) w.y}) gpu.release(p);
-    for (void * p : {(void *) bounce, (void *) idx_host, (void *) w_host}) gpu.release_host(p);
+    for (void * p : {(void *) bounce, (void *) idx_host, (void *) w_host, (void *) rows_host}) gpu.release_host(p);
 }
 
 // ---------------------------------------------------------------------------------------------------- usage
@@ -128,9 +129,10 @@ void Experts::read_raw(int il, int e, std::vector<float> & gate, std::vector<flo
 
 void Experts::load(bool verbose) {
     const int total = (int) loc.size();
-    double all = 0;
+    double all = 0, spare = 0;
     for (int k = 0; k < total; k++) all += (double) cls[(size_t) cls_of[(size_t) (k / hp.n_expert)]].geo.bytes();
-    const double vb = opt.vram_gb >= 0 ? opt.vram_gb * 1e9 : vmax(0.0, (double) gpu.mem_free() - opt.vram_keep_gb * 1e9);
+    for (auto & c : cls) spare += SPARE * (double) c.geo.bytes();
+    const double vb = opt.vram_gb >= 0 ? opt.vram_gb * 1e9 : vmax(0.0, (double) gpu.mem_free() - opt.vram_keep_gb * 1e9 - spare);
     std::vector<int> ord((size_t) total);
     std::vector<float> val((size_t) total);
     for (int k = 0; k < total; k++) { ord[(size_t) k] = k; val[(size_t) k] = value(k) / (float) cls[(size_t) cls_of[(size_t) (k / hp.n_expert)]].geo.bytes(); }
@@ -170,13 +172,36 @@ void Experts::load(bool verbose) {
     vram_used = (size_t) uv;
     ram_used = (size_t) ur;
     for (auto & c : cls) {
-        if (c.n_vram) c.dev = (u8 *) gpu.alloc((size_t) c.n_vram * c.geo.bytes());
+        if (c.n_vram && c.n_ram && opt.swap) for (int s = 0; s < SPARE; s++) { c.spare.push_back({c.n_vram + s, 0}); c.in_vram.push_back(-1); }
+        if (c.n_vram) c.dev = (u8 *) gpu.alloc(c.in_vram.size() * c.geo.bytes());
         for (int s = 0; s < c.n_vram; s++) loc[(size_t) c.in_vram[(size_t) s]].dev = c.dev + (size_t) s * c.geo.bytes();
         for (int p = 0; c.n_ram && p < c.geo.parts; p++) {
             c.host[p] = (u8 *) numa_alloc((size_t) c.n_ram * c.stride, pool.n_nodes() > 1 ? p : -1);
             KIRA_CHECK(c.host[p], "cannot reserve %.1f GB of RAM", (double) ((size_t) c.n_ram * c.stride) / 1e9);
         }
     }
+    // The memory of the store comes from the system while the experts for the VRAM are on their way, in the order in which it will be filled.
+    struct Piece { size_t c, at; };
+    std::vector<Piece> piece;
+    std::vector<size_t> needs;                                   // [r] so many pieces must be there before the expert is read
+    const size_t step = vmax((size_t) 64 << 20, huge_page());
+    std::vector<size_t> end(cls.size(), 0);
+    for (int k : r) {
+        const size_t ci = (size_t) cls_of[(size_t) (k / hp.n_expert)];
+        for (; end[ci] < (size_t) (loc[(size_t) k].slot + 1) * cls[ci].stride; end[ci] += step) piece.push_back({ci, end[ci]});
+        needs.push_back(piece.size());
+    }
+    HugePages mem[KIRA_MAXPART];
+    std::atomic<size_t> taken{0};
+    std::atomic<bool> stop{false}, hurry{false};
+    struct Join { std::thread t; std::atomic<bool> & stop; ~Join() { stop = true; if (t.joinable()) t.join(); } } memory{std::thread([&] {
+        unpin_thread();
+        if (tight > -2e9 && uv > ur / 2) make_room((size_t) ur);
+        for (size_t i = 0; i < piece.size() && !stop; taken = ++i) {
+            const Class & c = cls[piece[i].c];
+            for (int p = 0; p < c.geo.parts; p++) mem[p].take(c.host[p] + piece[i].at, vmin(step, (size_t) c.n_ram * c.stride - piece[i].at), pool.n_nodes() > 1 ? p : -1, hurry);
+        }
+    }), stop};
     const double t0 = now_s();
     double seen = t0, done = 0;
     struct Drain { std::vector<IoPool::Group> & g; ~Drain() { for (auto & q : g) IoPool::drain(q); } };      // on errors, too
@@ -222,26 +247,20 @@ void Experts::load(bool verbose) {
         gpu.finish(Q_UP);
     }
     std::string locked;
+    hurry = true;
     {   // RAM, the most valued experts first; another thread page-locks what is there
         std::vector<IoPool::Group> gr(r.size());
         Drain drain{gr};
         std::vector<std::atomic<int>> there(cls.size());         // so many slots of a class are filled
-        std::atomic<bool> stop{false};
         std::exception_ptr err;
-        std::thread lock([&] { try { locked = lock_ram(there, stop); } catch (...) { err = std::current_exception(); } });
-        struct Join { std::thread & t; std::atomic<bool> & stop; ~Join() { stop = true; if (t.joinable()) t.join(); } } join{lock, stop};
-        const size_t step = vmax((size_t) 64 << 20, huge_page());
-        std::vector<size_t> ready(cls.size(), 0);                // memory that numa_prepare has seen, per part
-        double small = 0;
+        Join lock{std::thread([&] {
+            while (taken < piece.size() && !stop) { timespec t = {0, 1000000}; nanosleep(&t, nullptr); }
+            try { locked = lock_ram(there, stop); } catch (...) { err = std::current_exception(); }
+        }), stop};
         for (size_t nx = 0, fin = 0; fin < r.size();) {
-            for (; nx < r.size() && nx < fin + 2 * (size_t) io.size(); nx++) {
+            for (; nx < r.size() && nx < fin + 2 * (size_t) io.size() && taken >= needs[nx]; nx++) {
                 const int k = r[nx];
-                const size_t ci = (size_t) cls_of[(size_t) (k / hp.n_expert)];
-                const Class & c = cls[ci];
-                for (; ready[ci] < (size_t) (loc[(size_t) k].slot + 1) * c.stride; ready[ci] += step) for (int p = 0; p < c.geo.parts; p++) {
-                    const size_t len = vmin(step, (size_t) c.n_ram * c.stride - ready[ci]);
-                    if (!numa_prepare(c.host[p] + ready[ci], len, pool.n_nodes() > 1 ? p : -1)) small += (double) len;
-                }
+                const Class & c = cls[(size_t) cls_of[(size_t) (k / hp.n_expert)]];
                 u8 * part[KIRA_MAXPART];
                 host_parts(c, loc[(size_t) k].slot, part);
                 read_expert(k / hp.n_expert, k % hp.n_expert, part, gr[nx], false);
@@ -257,21 +276,42 @@ void Experts::load(bool verbose) {
             if (fin == before) { timespec t = {0, 200000}; nanosleep(&t, nullptr); }
         }
         show(true);
-        if (verbose && small > 0) KIRA_LOG("  %.1f GB of the RAM store use small pages, free memory is too fragmented for more large ones", small / 1e9);
-        lock.join();
+        memory.t.join();
+        size_t small = 0;
+        for (auto & m : mem) small += m.small;
+        if (verbose && small) KIRA_LOG("  %.1f GB of the RAM store lie on small pages, Linux could not make more large ones", (double) small / 1e9);
+        lock.t.join();
         if (err) std::rethrow_exception(err);
     }
     if (verbose && ur > 0) KIRA_LOG("%s", locked.c_str());
+    for (auto & c : cls) if (c.n_ram && c.locked[0]) {
+        u8 * part[KIRA_MAXPART];
+        host_parts(c, 0, part);
+        double t = 0;
+        for (int s = 0; s < opt.stage; s++) {
+            upload(c, part, stage + (size_t) s * max_bytes);
+            if (!s) { gpu.finish(Q_UP); t = now_s(); }               // the first one only wakes the GPU up
+        }
+        gpu.finish(Q_UP);
+        bw_up = (opt.stage - 1) * (double) c.geo.bytes() / (now_s() - t);
+        if (verbose) KIRA_LOG("  the way to the GPU: %.1f GB/s", bw_up / 1e9);
+        break;
+    }
 }
-// Registers the RAM store with the GPU in pieces of up to 8 GB, the most used slots first, so that it can be read at full
-// speed.  The kernel may allow only part of it; the other slots then take a detour through a page-locked buffer.  Slots on
+// Registers the RAM store with the GPU in pieces of up to 4 GB, the most used slots first, so that it can be read at full
+// speed.  Behind an IOMMU that takes more: only what it maps with large pages arrives at 40 GB/s, the rest at 22.  For that a piece
+// has to begin where a large page does, and it must be smaller than 4 GiB, because the driver of NVIDIA maps so much at a time, less
+// one small page.  The kernel may allow only part of it; the other slots then take a detour through a page-locked buffer.  Slots on
 // small pages do so, too: Linux moves such pages when it tidies up, and that stops the GPU (see pool.h).  Waits until the slots
 // are filled, for before that they have no pages.  Returns what is worth telling.
+// Pages that lie where Linux wants to keep blocks movable (CMA) go elsewhere before they are locked, all those of a piece at once.  If
+// these are more than a sixteenth of all pages in use and no large ones are free, the kernel waits for itself and never returns.  So
+// the whole store must be there first, and a piece is a small part of it.
 std::string Experts::lock_ram(const std::vector<std::atomic<int>> & there, const std::atomic<bool> & stop) {
     double got = 0, want = 0;
     for (auto & c : cls) { c.locked.assign((size_t) c.n_ram, 0); want += (double) c.n_ram * (double) c.stride * c.geo.parts; }
     const size_t lim = gpu.pin_limit(), room = lim > ((size_t) 2 << 30) ? lim - ((size_t) 2 << 30) : 0;     // 2 GB for others
-    const double piece = env_int("KIRA_PIN_PIECE_MB", 8192) * 1048576.0;
+    const double piece = vmin(env_int("KIRA_PIN_PIECE_MB", 4094) * 1048576.0, want / 24);
     bool more = env_int("KIRA_PIN", 1) != 0, refused = false;
     std::vector<int> at(cls.size(), 0);                                         // next slot of each class
     while (more) {
@@ -284,10 +324,13 @@ std::string Experts::lock_ram(const std::vector<std::atomic<int>> & there, const
                 return true;
             };
             const double slot = (double) c.stride * c.geo.parts;
-            const int per = vmax(1, (int) (vmin(piece, (double) room - got) / slot));
+            int per = vmax(1, (int) (vmin(piece, (double) room - got) / slot));
             int & next = at[ci];
             while (!refused && next < c.n_ram && !steady(next)) next++;
             const int a = next;
+            int whole = 512;                                                    // so many slots fill large pages
+            while (whole > 1 && (size_t) (whole / 2) * c.stride % ((size_t) 2 << 20) == 0) whole /= 2;
+            if (a % whole) per = vmin(per, whole - a % whole); else if (per > whole) per -= per % whole;
             while (!refused && next < c.n_ram && next < a + per && (next == a || steady(next))) next++;
             const int n = next - a;
             if (n <= 0 || refused) continue;
@@ -364,7 +407,7 @@ void Experts::undo_reads() {                      // slots that were not filled 
 int Experts::worst(Class & c) {
     if (c.worst < 0 || now - c.worst_at > 16 || moving(c.worst) || loc[(size_t) c.worst].kind != VRAM || value(c.worst) > c.worst_v) {      // or it was used since
         c.worst = -1;
-        for (int k : c.in_vram) {
+        for (int k : c.in_vram) if (k >= 0) {
             const float v = value(k);
             if ((c.worst < 0 || v < c.worst_v) && !moving(k)) { c.worst = k; c.worst_v = v; }
         }
@@ -372,27 +415,24 @@ int Experts::worst(Class & c) {
     }
     return c.worst;
 }
-bool Experts::can_swap() {
-    int idle = 0, up = 0;
-    for (const Swap & s : sw) { idle += s.phase == IDLE; up += s.phase == A_BUF || s.phase == A_UP; }
-    return idle && up < 2 && free_stage() >= 0;
+bool Experts::worth(int a) {
+    if (loc[(size_t) a].kind != RAM || moving(a)) return false;
+    const int b = worst(cls[(size_t) cls_of[(size_t) (a / hp.n_expert)]]);
+    return b >= 0 && value(a) >= 1.25f * value(b);
 }
-bool Experts::begin_swap(int a, int st, u64 ev) {
+Experts::Swap * Experts::begin_swap(int a) {
     Class & c = cls[(size_t) cls_of[(size_t) (a / hp.n_expert)]];
     Swap * s = nullptr;
     for (Swap & x : sw) if (x.phase == IDLE) s = &x;
-    if (!opt.swap || !s || loc[(size_t) a].kind != RAM || moving(a)) return false;
-    const int b = worst(c);
-    if (b < 0 || value(a) < 1.25f * value(b)) return false;
-    const bool there = st >= 0;
-    if (!there && (st = free_stage()) < 0) return false;
-    s->a = a; s->b = b; s->stage = st; s->ram_slot = loc[(size_t) a].slot;
+    if (!s || c.spare.empty() || (c.spare.front().second && !gpu.done(c.spare.front().second))) return nullptr;
+    s->a = a; s->b = worst(c); s->slot = c.spare.front().first; s->ram_slot = loc[(size_t) a].slot;
+    c.spare.pop_front();
+    s->dev = c.dev + (size_t) s->slot * c.geo.bytes();
     s->locked = c.locked[(size_t) s->ram_slot] != 0;
     u8 * part[KIRA_MAXPART], * buf[KIRA_MAXPART];
     host_parts(c, s->ram_slot, part);
-    if (there) { s->ev = ev; s->phase = A_UP; }
-    else if (s->locked) {
-        upload(c, part, stage + (size_t) st * max_bytes);
+    if (s->locked) {
+        upload(c, part, s->dev);
         s->ev = gpu.mark(Q_UP);
         s->phase = A_UP;
     } else {
@@ -400,68 +440,52 @@ bool Experts::begin_swap(int a, int st, u64 ev) {
         host_copy(c, buf, part, s->io, false);
         s->phase = A_BUF;
     }
-    stage_busy[(size_t) st] = true;
-    return true;
+    return s;
 }
-void Experts::go_on(Swap & s) {
-    if (s.phase == A_BUF || s.phase == B_BUF ? s.io.open.load(std::memory_order_acquire) != 0 : !gpu.done(s.ev)) return;
-    Class & c = cls[(size_t) cls_of[(size_t) (s.a / hp.n_expert)]];
-    u8 * const st_dev = stage + (size_t) s.stage * max_bytes;
-    const size_t A = (size_t) s.a, B = (size_t) s.b;
-    u8 * part[KIRA_MAXPART], * buf[KIRA_MAXPART];
-    host_parts(c, s.ram_slot, part);
-    bounce_parts(c, opt.bounce + (int) (&s - sw), buf);
-    if (s.phase == A_BUF) {
-        upload(c, buf, st_dev);
-        s.ev = gpu.mark(Q_UP);
-        s.phase = A_UP;
-    } else if (s.phase == A_UP) {                 // a is readable on the GPU; its place in RAM can take b
-        loc[A] = {VRAM, -1, st_dev};
-        for (int p = 0; p < c.geo.parts; p++) gpu.copy(Q_DOWN, (s.locked ? part : buf)[p], loc[B].dev + (size_t) p * c.geo.part_bytes, c.geo.part_bytes);
-        s.ev = gpu.mark(Q_DOWN);
-        s.phase = B_DOWN;
-    } else if (s.phase == B_DOWN && !s.locked) {
-        host_copy(c, part, buf, s.io, false);
-        s.phase = B_BUF;
-    } else if (s.phase == B_DOWN || s.phase == B_BUF) {      // b is in RAM; a moves to its final place behind all kernels that still read b
-        const int vs = loc[B].slot;
-        u8 * d = c.dev + (size_t) vs * c.geo.bytes();
-        loc[B] = {RAM, s.ram_slot, nullptr};
-        c.in_ram[(size_t) s.ram_slot] = s.b;
-        gpu.copy(Q_MAIN, d, st_dev, c.geo.bytes());
-        loc[A] = {VRAM, vs, d};
-        c.in_vram[(size_t) vs] = s.a;
-        s.ev = gpu.mark(Q_MAIN);
-        s.phase = A_PLACE;
-    } else {
-        stage_busy[(size_t) s.stage] = false;
-        s.phase = IDLE;
-        st.swaps++;
-    }
-}
-void Experts::swap_step(const std::vector<int> & used) {      // used: experts in RAM that the present tokens needed
-    for (Swap & s : sw) if (s.phase != IDLE) go_on(s);
-    if (!opt.swap) return;
-    auto less = [&](int a, int b) { return value(a) < value(b); };
-    if (prompt_seen) {
-        prompt_seen = false;
-        wish.clear();
-        for (size_t k = 0; k < loc.size(); k++) {
-            const int b = loc[k].kind == RAM ? worst(cls[(size_t) cls_of[k / (size_t) hp.n_expert]]) : -1;
-            if (b >= 0 && value((int) k) > 1.25f * value(b)) wish.push_back((int) k);
+void Experts::go_on() {
+    for (Swap & s : sw) {
+        if (s.phase == IDLE || (s.phase == A_BUF || s.phase == B_BUF ? s.io.open.load(std::memory_order_acquire) != 0 : !gpu.done(s.ev))) continue;
+        Class & c = cls[(size_t) cls_of[(size_t) (s.a / hp.n_expert)]];
+        Loc & a = loc[(size_t) s.a], & b = loc[(size_t) s.b];
+        u8 * part[KIRA_MAXPART], * buf[KIRA_MAXPART];
+        host_parts(c, s.ram_slot, part);
+        bounce_parts(c, opt.bounce + (int) (&s - sw), buf);
+        if (s.phase == A_BUF) {
+            upload(c, buf, s.dev);
+            s.ev = gpu.mark(Q_UP);
+            s.phase = A_UP;
+        } else if (s.phase == A_UP) {             // a is there; its place in RAM can take b
+            a = {VRAM, s.slot, s.dev};
+            c.in_vram[(size_t) s.slot] = s.a;
+            for (int p = 0; p < c.geo.parts; p++) gpu.copy(Q_DOWN, (s.locked ? part : buf)[p], b.dev + (size_t) p * c.geo.part_bytes, c.geo.part_bytes);
+            s.ev = gpu.mark(Q_DOWN);
+            s.phase = B_DOWN;
+        } else if (s.phase == B_DOWN && !s.locked) {
+            host_copy(c, part, buf, s.io, false);
+            s.phase = B_BUF;
+        } else {                                  // b is in RAM; its place in VRAM is free when the kernels are done that still read it
+            c.in_vram[(size_t) b.slot] = -1;
+            c.spare.push_back({b.slot, gpu.mark(Q_MAIN)});
+            b = {RAM, s.ram_slot, nullptr};
+            c.in_ram[(size_t) s.ram_slot] = s.b;
+            s.phase = IDLE;
+            st.swaps++;
         }
-        std::sort(wish.begin(), wish.end(), less);
-        if (wish.size() > 500) wish.erase(wish.begin(), wish.end() - 500);
     }
-    std::vector<int> u(used);
-    std::sort(u.begin(), u.end(), less);
-    for (; !u.empty() && can_swap() && begin_swap(u.back()); u.pop_back()) {}
-    for (; !wish.empty() && can_swap(); wish.pop_back()) begin_swap(wish.back());
+}
+void Experts::want(std::vector<int> v) {
+    std::sort(v.begin(), v.end(), [&](int a, int b) { return value(a) < value(b); });
+    wish.insert(wish.end(), v.begin(), v.end());
+    if (wish.size() > 500) wish.erase(wish.begin(), wish.end() - 500);
+}
+void Experts::swap_some(int most) {
+    for (const Swap & s : sw) most -= s.phase != IDLE;
+    for (; !wish.empty() && most > 0; wish.pop_back()) if (worth(wish.back())) { if (!begin_swap(wish.back())) break; most--; }
 }
 void Experts::settle() {
     for (Swap & s : sw) while (s.phase != IDLE) {
         if (s.phase == A_BUF || s.phase == B_BUF) IoPool::wait(s.io); else gpu.wait(s.ev);
-        go_on(s);
+        go_on();
     }
 }
 
@@ -502,6 +526,7 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
     struct Ent { int k; int n; int tok[KIRA_MAXJOB]; float w[KIRA_MAXJOB]; };
     Class & c = cls[(size_t) cls_of[(size_t) il]];
     if (!fetched.empty() || cold.bad.load()) undo_reads();   // the last call ended with an error
+    if (!guests.empty() || !to_send.empty()) part_with_guests();
     if (il == 0) now += (u32) n;
     step++;
     KIRA_ASSERT(n * hp.n_used <= KIRA_MAXJOB);
@@ -544,7 +569,7 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
 
     // RAM: hand some to the GPU if the copy is faster than the cores
     if (opt.stream && c.cpu_s > 0 && in_ram.size() > 1) {
-        const double tu = (double) c.geo.bytes() / bw_up + 100e-6;
+        const double tu = (double) c.geo.bytes() / (0.5 * bw_up) + 100e-6;       // half: the cores read the same RAM meanwhile
         size_t best = 0, able = 0;
         auto can = [&](int i) { return c.locked[(size_t) loc[(size_t) en[i].k].slot] && !moving(en[i].k); };
         for (int i : in_ram) able += can(i);
@@ -555,22 +580,19 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
             return ca != cb ? ca < cb : value(en[a].k) < value(en[b].k);
         });
         for (; best; best--) {
-            const int s = free_stage();
-            if (s < 0) break;
-            const int i = in_ram.back();
+            const int i = in_ram.back(), k = en[i].k, s = free_stage();
+            const Swap * const w = worth(k) ? begin_swap(k) : nullptr;
+            if (!w && s < 0) break;
             in_ram.pop_back();
-            u8 * part[KIRA_MAXPART];
-            host_parts(c, loc[(size_t) en[i].k].slot, part);
-            u8 * dev = stage + (size_t) s * max_bytes;
-            upload(c, part, dev);
-            const u64 up = gpu.mark(Q_UP);
-            gpu.hold(Q_MAIN, up);
-            const Loc keep = loc[(size_t) en[i].k];
-            loc[(size_t) en[i].k].dev = dev;
+            u8 * const dev = w ? w->dev : stage + (size_t) s * max_bytes, * part[KIRA_MAXPART];
+            host_parts(c, loc[(size_t) k].slot, part);
+            if (!w) upload(c, part, dev);
+            gpu.hold(Q_MAIN, w ? w->ev : gpu.mark(Q_UP));
+            const Loc keep = loc[(size_t) k];
+            loc[(size_t) k].dev = dev;
             launch({i}, any);
-            loc[(size_t) en[i].k] = keep;
-            stage_ev[(size_t) s] = gpu.mark(Q_MAIN);
-            begin_swap(en[i].k, s, up);
+            loc[(size_t) k] = keep;
+            if (!w) stage_ev[(size_t) s] = gpu.mark(Q_MAIN);
             any = true;
             st.streamed++;
         }
@@ -579,7 +601,7 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
     // the cores
     used_cpu = false;
     CpuJob jobs[KIRA_MAXJOB];
-    if (!in_ram.empty() || !on_disk.empty()) cpu.set_input(x_host, n, hp.D);
+    if (!in_ram.empty() || !on_disk.empty()) { cpu.reserve(n, hp.D); cpu.set_input(x_host, 0, n); }
     auto cores = [&](const std::vector<int> & list, bool zero) {
         int nj = 0;
         for (int i : list) {
@@ -589,7 +611,7 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
             for (int p = 0; p < c.geo.parts; p++) j.part[p] = part[p];
             j.g = &c.geo; j.n_tok = en[i].n; j.tok = en[i].tok; j.w = en[i].w;
         }
-        cpu.run(jobs, nj, y_host, n, zero);
+        cpu.run(jobs, nj, y_host, 0, zero ? n : 0);
     };
     if (!in_ram.empty()) {
         const double t0 = now_s();
@@ -621,21 +643,32 @@ bool Experts::few(int il, int n, const float * x_dev, const float * x_host, Rout
                 read_expert(il, x.k % hp.n_expert, part, cold, true);
             }
             IoPool::wait(cold);
-            cpu.run(jobs, nj, y_host, n, !used_cpu);
+            cpu.run(jobs, nj, y_host, 0, used_cpu ? 0 : n);
             used_cpu = true;
         }
         st.t_cpu += now_s() - t1;
     }
-    std::vector<int> keys;
-    for (int i : in_ram) keys.push_back(en[i].k);
-    swap_step(keys);
+    // A copy takes RAM bandwidth that the cores need.  So one goes at a time, and it starts now that they are done: then it is
+    // through when the next layer needs them.  Only where the way to the GPU is slow two go side by side.
+    std::vector<int> v;
+    if (prompt_seen) {                            // what the prompt used much and is not in VRAM yet
+        prompt_seen = false;
+        wish.clear();
+        for (int k = 0; k < (int) loc.size(); k++) if (worth(k)) v.push_back(k);
+        want(v);
+        v.clear();
+    }
+    for (int i : in_ram) v.push_back(en[i].k);
+    want(v);
+    go_on();
+    swap_some(bw_up > 20e9 ? 1 : 2);
     return any;
 }
 
 void Experts::reserve_batch(int n) {
     if (n <= batch_n) return;
     for (void * p : {(void *) idx_dev, (void *) w_dev}) gpu.release(p);
-    for (void * p : {(void *) idx_host, (void *) w_host}) gpu.release_host(p);
+    for (void * p : {(void *) idx_host, (void *) w_host, (void *) rows_host}) gpu.release_host(p);
     batch_n = n;
     const size_t most = round_up((size_t) vmin(n, MANY), 64), wide = round_up((size_t) vmax(hp.D, hp.n_ff), 256);
     for (int i = 0; i < n_lanes; i++) {
@@ -647,11 +680,12 @@ void Experts::reserve_batch(int n) {
         w.au = (float *) gpu.alloc(most * (size_t) hp.n_ff * 4);
         w.y = i == 0 ? nullptr : (float *) gpu.alloc((size_t) n * (size_t) hp.D * 4);
     }
-    const size_t m = (size_t) n * (size_t) hp.n_used * 4;
+    const size_t m = round_up((size_t) n * (size_t) hp.n_used * 4, KIRA_BRING);
     idx_dev = (int *) gpu.alloc(m);
     w_dev = (float *) gpu.alloc(m);
     idx_host = (int *) gpu.alloc_host(m);
     w_host = (float *) gpu.alloc_host(m);
+    rows_host = (int *) gpu.alloc_host((size_t) n * 4);
 }
 
 void Experts::gpu_many(Lane & w, const Class & c, const u8 * base, int first, int cnt, const float * x, float * y) {
@@ -702,16 +736,46 @@ void Experts::gpu_many(Lane & w, const Class & c, const u8 * base, int first, in
     gpu.gemm(a, n_lanes);
 }
 
-void Experts::many(int il, int n, const float * x_dev, const float * x_host, Route r, float * y_dev, float * y_host, bool & used_cpu) {
+void Experts::part_with_guests() {
+    for (const Guest & x : guests) { stage_ev[(size_t) x.slot] = x.ev; stage_busy[(size_t) x.slot] = false; }
+    guests.clear();
+    to_send.clear();
+}
+void Experts::ahead(int il, const std::vector<int> & e) {
+    part_with_guests();
+    guest_il = il;
+    if (opt.stream) for (size_t i = e.size(); i--;) to_send.push_back(key(il, e[i]));
+    feed();
+}
+void Experts::feed() {
+    if (to_send.empty()) return;
+    int open = 0;                                 // so many are on their way; no more than needed, for the routing may show others that are more urgent
+    while (open < 3 && open < (int) guests.size() && !gpu.done(guests[guests.size() - 1 - (size_t) open].ev)) open++;
+    for (int s; open < 3 && !to_send.empty() && (s = free_stage()) >= 0;) {
+        const int k = to_send.back();
+        to_send.pop_back();
+        const Class & c = cls[(size_t) cls_of[(size_t) guest_il]];
+        const Loc & l = loc[(size_t) k];
+        if (l.kind != RAM || !c.locked[(size_t) l.slot] || moving(k)) continue;
+        u8 * part[KIRA_MAXPART];
+        host_parts(c, l.slot, part);
+        upload(c, part, stage + (size_t) s * max_bytes);
+        stage_busy[(size_t) s] = true;
+        guests.push_back({k, s, gpu.mark(Q_UP)});
+        open++;
+    }
+}
+
+void Experts::many(int il, int n, const float * x_dev, float * x_host, Route r, float * y_dev, float * y_host) {
     Class & c = cls[(size_t) cls_of[(size_t) il]];
     KIRA_ASSERT(n <= batch_n);
     if (!fetched.empty() || cold.bad.load()) undo_reads();   // the last call ended with an error
+    const int U = hp.n_used, E = hp.n_expert;
     settle();
-    if (il == 0) now += (u32) n;
-    step++;
     prompt_seen = true;
     const float slow = spread(n, kSlow), quick = spread(n, kQuick);
-    const int U = hp.n_used, E = hp.n_expert;
+    if (il == 0) now += (u32) n;
+    step++;
     std::vector<int> first((size_t) E + 1, 0), cnt((size_t) E, 0);
     for (int i = 0; i < n * U; i++) cnt[(size_t) r.id[i]]++;
     for (int e = 0; e < E; e++) first[(size_t) e + 1] = first[(size_t) e] + cnt[(size_t) e];
@@ -721,19 +785,32 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
         idx_host[i] = t;
         w_host[i] = r.w[t * U + u];
     }
-    gpu.copy(Q_MAIN, idx_dev, idx_host, (size_t) (n * U) * 4);
-    gpu.copy(Q_MAIN, w_dev, w_host, (size_t) (n * U) * 4);
+    gpu.bring(idx_dev, idx_host, (size_t) (n * U) * 4);
+    gpu.bring(w_dev, w_host, (size_t) (n * U) * 4);
     FillArgs z = {y_dev, (size_t) n * (size_t) hp.D};
     gpu.run(KN_FILL, (u32) ((z.n + 4095) / 4096), 64, z);
 
+    struct Work { int e; const u8 * dev; int slot; u64 ev; };     // slot: in the stage, or -1
+    std::vector<Work> coming;                     // on the way to the GPU
+    std::deque<Work> ready;                       // arrived
+    std::vector<bool> sent((size_t) E, false);
+    if (guest_il == il) for (size_t i = 0; i < guests.size();) {
+        const Guest x = guests[i];
+        const int e = x.k % E;
+        if (!cnt[(size_t) e]) { i++; continue; }
+        coming.push_back({e, stage + (size_t) x.slot * max_bytes, x.slot, x.ev});
+        sent[(size_t) e] = true;
+        guests.erase(guests.begin() + (long) i);
+    }
+    part_with_guests();
     std::vector<int> v, ram, disk;
     for (int e = 0; e < E; e++) if (cnt[(size_t) e]) {
         const int k = key(il, e);
         touch(k, slow * (float) cnt[(size_t) e], quick * (float) cnt[(size_t) e]);
         const Kind kd = loc[(size_t) k].kind;
-        (kd == VRAM ? v : kd == RAM ? ram : disk).push_back(e);
+        if (!sent[(size_t) e]) (kd == VRAM ? v : kd == RAM ? ram : disk).push_back(e);
     }
-    st.vram += v.size(); st.ram += ram.size(); st.disk += disk.size();
+    st.vram += v.size(); st.ram += ram.size() + coming.size(); st.disk += disk.size(); st.streamed += coming.size();
     // The GPU's queues, the way to the GPU and the cores work side by side.  The GPU computes what has arrived, and in the
     // meantime what lies in VRAM; of the experts in RAM it takes those with the most tokens, the cores those with the fewest.
     auto by_tokens = [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; };
@@ -746,19 +823,35 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
     double cpu_left = 0, gpu_left = 0;            // seconds for that, and for what the GPU has to do anyway
     for (int e : ram) cpu_left += cpu_s(e);
     for (int e : v) gpu_left += gpu_s(e);
+    for (const Work & k : coming) gpu_left += gpu_s(k.e);
+    // The cores need the inputs of a few tokens only: these rows go to the host, in the order in which the cores will want them.
+    std::vector<int> row_of((size_t) n, -1), row((size_t) (n * U)), upto(ram.size());      // row: idx_host in rows; upto: rows that are needed for ram[i] and those behind it
+    int n_rows = 0;
+    for (size_t i = ram.size(); i--; upto[i] = n_rows) for (int j = first[(size_t) ram[i]]; j < first[(size_t) ram[i] + 1]; j++) {
+        int & t = row_of[(size_t) idx_host[j]];
+        if (t < 0) { t = n_rows; rows_host[n_rows++] = idx_host[j]; }
+        row[(size_t) j] = t;
+    }
+    constexpr int PIECE = 256;
+    std::deque<u64> row_ev;                       // one event for each piece
+    gpu.on(Q_SIDE2);
+    for (int a = 0; a < n_rows; a += PIECE) {
+        gpu.rows(x_host + (size_t) a * (size_t) hp.D, nullptr, x_dev, rows_host + a, vmin(PIECE, n_rows - a), hp.D);
+        row_ev.push_back(gpu.mark(Q_SIDE2));
+    }
+    gpu.on(Q_MAIN);
+    std::atomic<int> arrived{0};                  // so many rows
+    int seen = 0;                                 // and the cores have taken so many
     std::string err;
     double cpu_time = 0, cpu_plan = 0;
-    bool cpu_did = false;
-    std::thread cores;
-    pool.lead(false);                             // that thread leads the CPU workers now, this one feeds the GPU
-    if (hi) cores = std::thread([&] {
+    auto compute = [&] {
         pool.lead(true);
         try {
-            const double t0 = now_s();
-            cpu.set_input(x_host, n, hp.D);
+            double t0 = 0;
+            cpu.reserve(n_rows, hp.D);
             for (;;) {
                 CpuJob j[8];
-                int nj = 0, tk = 0;
+                int nj = 0, tk = 0, need = 0;
                 {
                     std::lock_guard<std::mutex> l(mx);
                     while (nj < 8 && tk < 48 && hi > lo) {
@@ -766,7 +859,8 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
                         u8 * part[KIRA_MAXPART];
                         host_parts(c, loc[(size_t) key(il, e)].slot, part);
                         for (int p = 0; p < c.geo.parts; p++) j[nj].part[p] = part[p];
-                        j[nj].g = &c.geo; j[nj].n_tok = cnt[(size_t) e]; j[nj].tok = idx_host + first[(size_t) e]; j[nj].w = w_host + first[(size_t) e];
+                        j[nj].g = &c.geo; j[nj].n_tok = cnt[(size_t) e]; j[nj].tok = &row[(size_t) first[(size_t) e]]; j[nj].w = w_host + first[(size_t) e];
+                        need = upto[(size_t) hi];
                         tk += cnt[(size_t) e];
                         nj++;
                         cpu_left -= cpu_s(e);
@@ -774,16 +868,20 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
                     }
                 }
                 if (!nj) break;
-                cpu.run(j, nj, y_host, n, !cpu_did);
-                cpu_did = true;
+                while (arrived.load(std::memory_order_acquire) < need) cpu_relax();
+                if (t0 == 0) t0 = now_s();
+                cpu.set_input(x_host, seen, need);
+                cpu.run(j, nj, y_host, seen, need);
+                seen = need;
             }
-            cpu_time = now_s() - t0;
-        } catch (const std::exception & e) { err = e.what(); }
-    });
+            if (t0 > 0) cpu_time = now_s() - t0;  // the GPU may have taken all of them
+        } catch (const std::exception & e) {
+            err = e.what();
+            std::lock_guard<std::mutex> l(mx);
+            lo = hi;                              // nobody will compute the rest, so the loop below must not wait for it
+        }
+    };
 
-    struct Work { int e; const u8 * dev; int slot; u64 ev; };     // slot: in the stage, or -1
-    std::vector<Work> coming;                     // on the way to the GPU
-    std::deque<Work> ready;                       // arrived
     size_t vi = 0, di = 0;
     std::vector<IoPool::Group> gr((size_t) opt.bounce);
     std::vector<int> what((size_t) opt.bounce, -1);
@@ -824,9 +922,13 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
         gpu_left += gpu_s(e);
         return e;
     };
+    std::thread cores;
+    pool.lead(false);                             // that thread leads the CPU workers now, this one feeds the GPU
     try {
+        if (hi) cores = std::thread(compute);
         for (;;) {
             bool moved = false, all_busy = true, on_way = false;
+            while (!row_ev.empty() && gpu.done(row_ev.front())) { row_ev.pop_front(); arrived.store(row_ev.empty() ? n_rows : arrived.load() + PIECE, std::memory_order_release); }
             for (size_t i = 0; i < coming.size();) {
                 if (!gpu.done(coming[i].ev)) { i++; continue; }
                 ready.push_back(coming[i]);
@@ -883,11 +985,12 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
             }
             bool rest;
             { std::lock_guard<std::mutex> l(mx); rest = opt.stream && lo < hi; }
-            if (!rest && !on_way && di == disk.size() && vi == v.size() && coming.empty() && ready.empty()) break;
-            if (!moved) { timespec q = {0, 30000}; nanosleep(&q, nullptr); }
+            if (!rest && !on_way && di == disk.size() && vi == v.size() && coming.empty() && ready.empty() && row_ev.empty()) break;
+            if (!moved && row_ev.empty()) { timespec q = {0, 30000}; nanosleep(&q, nullptr); }
         }
     } catch (...) {
         { std::lock_guard<std::mutex> l(mx); lo = hi; }
+        arrived = n_rows;                         // nobody shall wait for them any more
         if (cores.joinable()) cores.join();
         for (auto & q : gr) while (q.open.load()) cpu_relax();
         for (const Work & k : coming) { stage_ev[(size_t) k.slot] = k.ev; stage_busy[(size_t) k.slot] = false; }
@@ -905,9 +1008,9 @@ void Experts::many(int il, int n, const float * x_dev, const float * x_host, Rou
     AddArgs sum = {y_dev, nullptr, nullptr, z.n};
     for (Lane & w : lane) if (w.y && w.used) { gpu.hold(Q_MAIN, gpu.mark(w.q)); (sum.a ? sum.b : sum.a) = w.y; }
     if (sum.a) gpu.run(KN_ADD, (u32) ((sum.n + 4095) / 4096), 64, sum);
+    if (seen) gpu.rows(y_dev, rows_host, y_host, nullptr, seen, hp.D, true);       // straight from host memory, which the cores write again only after the next routing
     st.t_gpu_wait += now_s() - t0;
     st.t_cpu += cpu_time;
-    used_cpu = cpu_did;
 }
 
 std::string Experts::summary() const {

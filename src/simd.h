@@ -15,7 +15,8 @@ SI void prefetch(const void * p) { __builtin_prefetch(p, 0, 3); }
 SI u64 load64(const u8 * p) { u64 x; memcpy(&x, p, 8); return x; }
 
 #define R8(a) a, a, a, a, a, a, a, a
-#define W8(a) a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1, a, a + 1
+#define W4(a) a, a + 1, a, a + 1, a, a + 1, a, a + 1
+#define W8(a) W4(a), W4(a)
 
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 typedef __m256i V;
@@ -58,11 +59,18 @@ SI V v_round(Vf a, Vf b, Vf c, Vf d) {               // 32 floats -> bytes
     return _mm256_permutevar8x32_epi32(r, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
 }
 
-#define S8(a) a, -1, a, -1, a, -1, a, -1, a, -1, a, -1, a, -1, a, -1
+#define S4(a) (a), -1, (a), -1, (a), -1, (a), -1
+#define S8(a) S4(a), S4(a)
 #define EIGHT(M) {M(0)}, {M(1)}, {M(2)}, {M(3)}, {M(4)}, {M(5)}, {M(6)}, {M(7)}
 #define SGN(g) R8(2 * g), R8(2 * g + 1), R8(2 * g), R8(2 * g + 1)
+#if defined(__GFNI__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+#define KIRA_PAIRS                   // see v_dot2; the tables pick the factors of two groups for it, G and G ^ 1
+#define SCB(g) S4(g & 6), S4(g | 1), S4(g & 6), S4(g | 1)
+#define SCW(g) W4(2 * (g & 6)), W4(2 * (g | 1)), W4(2 * (g & 6)), W4(2 * (g | 1))
+#else
 #define SCB(g) S8(g), S8(g)
 #define SCW(g) W8(2 * g), W8(2 * g)
+#endif
 alignas(32) static const int8_t kSign[8][32] = {EIGHT(SGN)};     // sign bytes of group g, each eight times
 alignas(32) static const int8_t kByte[8][32] = {EIGHT(SCB)};     // byte g of each lane as 16-bit value
 alignas(32) static const int8_t kWord[8][32] = {EIGHT(SCW)};     // 16-bit value g of each lane
@@ -76,6 +84,20 @@ SI void v_zip(V lo, V hi, u16 * y) {   // low and high bytes -> 16-bit values: n
     _mm256_store_si256((V *) y, _mm256_unpacklo_epi8(lo, hi));
     _mm256_store_si256((V *) (y + 16), _mm256_unpackhi_epi8(lo, hi));
 }
+#ifdef KIRA_PAIRS
+// The signs of all groups at once: byte j of m holds the signs number j of groups 0 to 6 from bit 7 downwards and a one below them,
+// so that shifted by G it is below or above zero, never zero.  Group 7 has a vector of its own.
+struct Signs { V m, last; };
+SI Signs signs(V s, u64 top) {       // sign bytes in split order; top: the bits of such a byte whose parity is the eighth sign
+    const V bits = _mm256_set1_epi64x((long long) (top << 56 | 0x40201008040201));
+    const V a = _mm256_shuffle_epi8(s, _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, -1, 1, 3, 5, 7, 9, 11, 13, -1)));
+    const V b = _mm256_shuffle_epi8(s, _mm256_broadcastsi128_si256(_mm_setr_epi8(14, -1, -1, -1, -1, -1, -1, -1, 15, -1, -1, -1, -1, -1, -1, -1)));
+    return {_mm256_gf2p8affine_epi64_epi8(bits, a, 1), _mm256_gf2p8affine_epi64_epi8(bits, b, 1)};
+}
+SI Signs signs7(V s) { return signs(s, 0x7f); }
+SI Signs signs8(V s) { return signs(s, 0x80); }
+template <int G> SI V sign_mask(const Signs & s) { return G == 7 ? s.last : _mm256_slli_epi16(s.m, G); }
+#else
 SI V parity8(V t) {   // sets bit 7 of every byte so that the byte has an even number of ones; bit 7 must be 0
     const V tab = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
     const V n = _mm256_and_si256(_mm256_xor_si256(t, _mm256_srli_epi16(t, 4)), _mm256_set1_epi8(15));
@@ -85,6 +107,7 @@ template <int G> SI V sign_mask(V s) {   // sign bytes in split order -> 32 byte
     const V bits = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
     return _mm256_cmpeq_epi8(_mm256_and_si256(SHUF(s, kSign, G), bits), bits);
 }
+#endif
 // 2*scale+1 of the 8 groups, from which scale16 (after scale_bits) or scale8 pick the factors of group G for v_dot
 SI V scale_bits(V s) {   // from bit 7 of the sign bytes, as 16-bit values in both lanes
     const V w = _mm256_maddubs_epi16(v_top(s), _mm256_setr_epi64x(0x0402040204020402ll, 0x0402040204020402ll, 0x1008100810081008ll, 0x1008100810081008ll));
@@ -103,12 +126,20 @@ SI V scale_nibbles4(const u8 * p) {   // 4 bytes: groups 0-3 from the low nibble
 }
 template <int G> SI V scale16(V s) { return SHUF(s, kWord, G); }
 template <int G> SI V scale8(V s) { return SHUF(s, kByte, G); }
+#ifdef KIRA_PAIRS
+SI V load4x64(const u64 * g, u32 a, u32 b, u32 c, u32 d) {          // the small cores of Intel need two steps for each operation on 32 bytes
+#define TWO(a, b) _mm_castps_si128(_mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64((const __m128i *) (g + a))), (const __m64 *) (g + b)))
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(TWO(a, b)), TWO(c, d), 1);
+#undef TWO
+}
+#else
 // broadcasts and blends instead of inserts: the shuffle port is the scarce one on many Intel cores
 SI V load4x64(const u64 * g, u32 a, u32 b, u32 c, u32 d) {
     const V x = _mm256_blend_epi32(_mm256_set1_epi64x((long long) g[a]), _mm256_set1_epi64x((long long) g[b]), 0x0C);
     const V y = _mm256_blend_epi32(_mm256_set1_epi64x((long long) g[c]), _mm256_set1_epi64x((long long) g[d]), 0xC0);
     return _mm256_blend_epi32(x, y, 0xF0);
 }
+#endif
 template <class I> SI V load8x32(const u32 * g, const I * i) {
 #define BL(a, b, m) _mm256_blend_epi32(a, b, m)
 #define BC(k) _mm256_set1_epi32((int) g[i[k]])
@@ -126,10 +157,34 @@ SI V v_dot4(V w, V x) {   // the sums for signed weights without a factor
     const V g = _mm256_abs_epi8(w), v = _mm256_sign_epi8(x, w);
     return _mm256_madd_epi16(_mm256_maddubs_epi16(g, v), _mm256_set1_epi16(1));
 }
+#ifdef KIRA_PAIRS
+// The same for two groups: magnitudes g and h, signs m and n, activations x and z.  The sums (at most 4 * 62 * 127 = 31496) fit in 16 bits,
+// so that one multiplication by the factors serves both groups: three do the work of four.
+SI V v_fresh() { V z; __asm__("vpxor %x0, %x0, %x0" : "=x"(z)); return z; }       // free; the compiler would copy a zero, which small cores have to compute
+SI V v_dot2(V y, V g, V m, V x, V h, V n, V z, V s) {
+    const V a = _mm256_dpbusd_epi32(v_fresh(), g, _mm256_sign_epi8(x, m)), b = _mm256_dpbusd_epi32(v_fresh(), h, _mm256_sign_epi8(z, n));
+    return _mm256_dpwssd_epi32(y, _mm256_packs_epi32(a, b), s);
+}
+SI V v_abs(V w) { return _mm256_abs_epi8(w); }
+SI bool fp4_near(const u8 * p, int n, int low) {     // are these n exponents low to low + 14?  Then fp4_powers fit in 16 bits
+    V m = v_zero();
+    for (int i = 0; i < n; i += 32) m = _mm256_max_epu8(m, _mm256_sub_epi8(v_load(p + i), v_set8(low)));
+    m = _mm256_subs_epu8(m, v_set8(14));
+    return _mm256_testz_si256(m, m);
+}
+SI V fp4_powers(const u8 * p, int low) {             // 2^(e-low) of the 8 groups for scale16
+    const V f = _mm256_sllv_epi32(_mm256_set1_epi32(1), _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) p)), _mm256_set1_epi32(low)));
+    return _mm256_permute4x64_epi64(_mm256_packus_epi32(f, f), 0x88);
+}
+#endif
 SI V fp4(const u8 * p) {   // 16 bytes: weights 0-15 from the low nibbles, 16-31 from the high ones
     const V lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12));
     const __m128i n = _mm_loadu_si128((const __m128i *) p);
+#ifdef KIRA_PAIRS
+    return _mm256_shuffle_epi8(lut, _mm256_gf2p8affine_epi64_epi8(_mm256_broadcastsi128_si256(n), _mm256_setr_epi64x(0x0102040800000000, 0x0102040800000000, 0x1020408000000000, 0x1020408000000000), 0));
+#else
     return _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_inserti128_si256(_mm256_castsi128_si256(n), _mm_srli_epi16(n, 4), 1), _mm256_set1_epi8(15)));
+#endif
 }
 SI void fp4_scales(const u8 * p, float * y) {   // eight times 2^(e-128), built directly in the exponent field
     const V e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) p));

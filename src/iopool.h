@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -17,8 +18,21 @@ public:
         std::atomic<bool> bad{false};
         std::string error;
     };
+    // n threads, or fewer where a user, a service or a container may not have so many.  Some places stay free then: loading, the cores
+    // of a prompt and the connections of the server need threads later on.
     explicit IoPool(int n) {
-        for (int i = 0; i < n; i++) th.emplace_back([this] { work(); });
+        constexpr int OTHERS = 16;
+        std::atomic<bool> go{false};
+        std::vector<std::thread> place;           // these keep the places until the readers are there
+        place.reserve((size_t) OTHERS);
+        th.reserve((size_t) n);
+        try {
+            for (int i = 0; i < OTHERS; i++) place.emplace_back([&go] { while (!go) { timespec t = {0, 50000}; nanosleep(&t, nullptr); } });
+            for (int i = 0; i < n; i++) th.emplace_back([this] { work(); });
+        } catch (const std::system_error &) {}
+        go = true;
+        for (auto & t : place) t.join();
+        if (th.empty()) th.emplace_back([this] { work(); });
     }
     ~IoPool() {
         { std::lock_guard<std::mutex> l(m); stop = true; }

@@ -255,7 +255,7 @@ void Model::embed(const int * tok, int n, float * out) {
 
 // ---------------------------------------------------------------------------------------------------- n-gram memory
 constexpr int EC_BITS = 16;      // cached rows
-Engram::Engram(const Gguf & g_, const HParams & h, IoPool & io_) : g(g_), hp(h), io(io_), t(nullptr) {
+Engram::Engram(const Gguf & g_, const HParams & h, Pool & p) : g(g_), hp(h), pool(p), t(nullptr) {
     if (h.e_layers.empty()) return;
     t = &g.need("per_layer_token_embd.weight");
     n_cols = (h.e_ngram - 1) * h.e_heads;
@@ -263,26 +263,49 @@ Engram::Engram(const Gguf & g_, const HParams & h, IoPool & io_) : g(g_), hp(h),
     KIRA_CHECK(t->ne[0] == h.e_dim && can_dequant(t->type), "the Engram table has an unexpected shape or type (%s)", type_name(t->type));
     for (size_t c = 0; c < h.e_prime.size(); c++)
         KIRA_CHECK(h.e_prime[c] >= 2 && (i64) (h.e_off[c] + h.e_prime[c]) <= t->rows(), "the Engram table is too small");
-    for (size_t e = 0; e < h.e_layers.size(); e++) grp.emplace_back(new IoPool::Group);
+    for (Batch & b : two) for (size_t e = 0; e < h.e_layers.size(); e++) b.grp.emplace_back(new IoPool::Group);
     tag.assign(1u << EC_BITS, 0xffffffffu);
     cache.resize(row_bytes << EC_BITS);
+    pool.lead(false);                             // threads inherit the core of the one that starts them
+    io.reset(new IoPool(96));                     // more do not make an SSD faster
+    pool.lead(true);
 }
-static inline u32 ec_slot(u32 id) { return (id * 2654435769u) >> (32 - EC_BITS); }
+static inline u32 ec_slot(u32 id, int bits = EC_BITS) { return (id * 2654435769u) >> (32 - bits); }
 
+void Engram::retire(Batch & b) {                  // its reads end, and its rows move into the cache
+    bool good = b.n > 0;                          // a failed read was the last call's error, not one of this call
+    for (auto & q : b.grp) { IoPool::drain(*q); good &= !q->bad.exchange(false); }
+    if (good) for (u32 i : b.miss) {
+        const u32 s = ec_slot(b.ids[i]);
+        tag[s] = b.ids[i];
+        memcpy(&cache[s * row_bytes], &b.rows[i * row_bytes], row_bytes);
+    }
+    b.miss.clear();
+    b.n = 0;
+}
 void Engram::start(const int * hist, i64 pos0, int n) {
     if (!n_cols) return;
-    bool bad = false;                             // a failed read was the last call's error, not one of this call
-    for (auto & q : grp) { IoPool::drain(*q); bad |= q->bad.exchange(false); }
-    if (!bad) for (u32 i : miss) {                // rows of the last call move into the cache
-        const u32 s = ec_slot(ids[i]);
-        tag[s] = ids[i];
-        memcpy(&cache[s * row_bytes], &rows[i * row_bytes], row_bytes);
-    }
-    miss.clear();
-    n_tok = n;
+    retire(two[now]);
+    now ^= 1;
+    Batch & b = two[now];
+    bool good = true;                             // what failed ahead of time gets a second chance
+    for (auto & q : b.grp) good &= !q->bad;
+    if (good && b.n == n && b.pos0 == pos0 && std::equal(b.hist.begin(), b.hist.end(), hist)) return;      // on its way already
+    retire(b);
+    begin(b, hist, pos0, n, true);
+}
+void Engram::ahead(const int * hist, i64 pos0, int n) {
+    if (!n_cols) return;
+    retire(two[now ^ 1]);
+    begin(two[now ^ 1], hist, pos0, n, false);
+}
+void Engram::begin(Batch & b, const int * hist, i64 pos0, int n, bool urgent) {
     const int ng = hp.e_ngram, nm = (int) hp.e_layers.size();
-    ids.resize((size_t) nm * (size_t) n * (size_t) n_cols);
-    rows.resize(ids.size() * row_bytes);
+    b.pos0 = pos0;
+    b.hist.assign(hist, hist + n + ng - 1);
+    b.ids.resize((size_t) nm * (size_t) n * (size_t) n_cols);
+    b.from.resize(b.ids.size());
+    b.rows.resize(b.ids.size() * row_bytes);
     auto cid = [&](int tok) { return tok < 0 || tok >= (int) hp.e_map.size() ? -1 : hp.e_map[(size_t) tok]; };
     const u64 pad = (u64) hp.e_map[(size_t) hp.e_pad];
     size_t k = 0;
@@ -300,39 +323,51 @@ void Engram::start(const int * hist, i64 pos0, int n) {
             roll ^= v[o] * mult[o];
             for (int h = 0; h < hp.e_heads; h++, k++) {
                 const size_t col = (size_t) (e * n_cols + (o - 1) * hp.e_heads + h);
-                ids[k] = (u32) (roll % hp.e_prime[col] + hp.e_off[col]);
+                b.ids[k] = (u32) (roll % hp.e_prime[col] + hp.e_off[col]);
             }
         }
     }
     size_t none = 0;
-    for (u32 i = 0; i < ids.size(); i++) {
-        if (hist[ng - 1 + (int) (i / (size_t) n_cols) % n] < 0) { memset(&rows[i * row_bytes], 0, row_bytes); none++; continue; }
-        const u32 s = ec_slot(ids[i]);
-        if (tag[s] == ids[i]) memcpy(&rows[i * row_bytes], &cache[s * row_bytes], row_bytes);
-        else miss.push_back(i);
+    constexpr int SEEN = 18;
+    if (n > 4) seen.assign((size_t) 1 << SEEN, ~0u);
+    for (u32 i = 0; i < b.ids.size(); i++) {
+        b.from[i] = i;
+        if (hist[ng - 1 + (int) (i / (size_t) n_cols) % n] < 0) { memset(&b.rows[i * row_bytes], 0, row_bytes); none++; continue; }
+        const u32 s = ec_slot(b.ids[i]);
+        if (tag[s] == b.ids[i]) { memcpy(&b.rows[i * row_bytes], &cache[s * row_bytes], row_bytes); continue; }
+        if (n > 4) {
+            u32 & j = seen[ec_slot(b.ids[i], SEEN)];
+            if (j != ~0u && b.ids[j] == b.ids[i]) { b.from[i] = j; continue; }
+            j = i;
+        }
+        b.miss.push_back(i);
     }
-    rows_read += miss.size();
-    rows_cached += ids.size() - miss.size() - none;
-    // the rows of the first module are needed first: they are queued last, because urgent jobs overtake
+    rows_read += b.miss.size();
+    rows_cached += b.ids.size() - b.miss.size() - none;
+    // The rows of the first module are needed first: they are queued last, because urgent jobs overtake.  Of the others none does.
     const size_t mod = (size_t) n * (size_t) n_cols;
-    size_t end = miss.size();
-    for (int e = nm - 1; e >= 0; e--) {
-        size_t from = end;
-        while (from && miss[from - 1] >= (size_t) e * mod) from--;
-        const size_t cnt = end - from, per = n <= 4 ? vmax<size_t>(1, (cnt + (e ? 5 : 11)) / (e ? 6 : 12)) : vmin<size_t>(64, vmax<size_t>(1, cnt / ((size_t) io.size() * 4)));
+    for (int j = 0; j < nm; j++) {
+        const int e = urgent ? nm - 1 - j : j;
+        const size_t from = (size_t) (std::lower_bound(b.miss.begin(), b.miss.end(), (u32) ((size_t) e * mod)) - b.miss.begin());
+        const size_t end = (size_t) (std::lower_bound(b.miss.begin(), b.miss.end(), (u32) ((size_t) (e + 1) * mod)) - b.miss.begin());
+        const size_t cnt = end - from, per = n <= 4 ? vmax<size_t>(1, (cnt + (e ? 5 : 11)) / (e ? 6 : 12)) : vmin<size_t>(64, vmax<size_t>(1, cnt / ((size_t) io->size() * 4)));
         for (size_t a = from; a < end; a += per) {
             const size_t z = vmin(a + per, end);
-            io.add(*grp[(size_t) e], [this, a, z] {
-                thread_local AlignedBuf b;
+            io->add(*b.grp[(size_t) e], [this, &b, a, z] {
+                thread_local AlignedBuf buf;
                 for (size_t i = a; i < z; i++)
-                    memcpy(&rows[miss[i] * row_bytes], g.read_direct(*t, (u64) ids[miss[i]] * row_bytes, row_bytes, b), row_bytes);
-            }, true);
+                    memcpy(&b.rows[b.miss[i] * row_bytes], g.read_direct(*t, (u64) b.ids[b.miss[i]] * row_bytes, row_bytes, buf), row_bytes);
+            }, urgent);
         }
-        end = from;
     }
+    b.n = n;                                      // complete
 }
 void Engram::get(int e, int first, int cnt, float * out) {
-    IoPool::wait(*grp[(size_t) e]);
-    const size_t base = ((size_t) e * (size_t) n_tok + (size_t) first) * (size_t) n_cols;
-    for (size_t i = 0; i < (size_t) cnt * (size_t) n_cols; i++) dequant_row(t->type, &rows[(base + i) * row_bytes], out + i * (size_t) hp.e_dim, hp.e_dim);
+    const Batch & b = two[now];
+    IoPool::wait(*b.grp[(size_t) e]);
+    const size_t w = (size_t) n_cols, base = ((size_t) e * (size_t) b.n + (size_t) first) * w, dim = (size_t) hp.e_dim;
+    auto one = [&](size_t k) { for (size_t i = k * w; i < (k + 1) * w; i++) dequant_row(t->type, &b.rows[b.from[base + i] * row_bytes], out + i * dim, hp.e_dim); };
+    if (cnt < 8) { for (int k = 0; k < cnt; k++) one((size_t) k); return; }
+    std::atomic<int> next{0};
+    pool.each([&](int) { for (int k; (k = next.fetch_add(4)) < cnt;) for (int i = k; i < vmin(k + 4, cnt); i++) one((size_t) i); });
 }

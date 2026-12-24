@@ -23,7 +23,6 @@ public:
     int  n_nodes() const { return used_nodes; }
     void lead(bool on) const;              // the calling thread takes (gives up) the core of thread 0
     void run(Fn fn, void * arg);           // returns when all threads are done
-    void barrier();                        // for use inside fn, by all threads
     template <class F> void each(F && f) { // f(tid)
         run([](void * a, int tid) { (*(F *) a)(tid); }, &f);
     }
@@ -35,8 +34,6 @@ private:
     std::vector<std::thread> threads;
     alignas(64) std::atomic<u32> gen{0};
     alignas(64) std::atomic<int> left{0};
-    alignas(64) std::atomic<int> bar_in{0};
-    alignas(64) std::atomic<u32> bar_gen{0};
     alignas(64) std::atomic<int> sleepers{0};
     std::atomic<bool> stop{false};
     Fn fn = nullptr;
@@ -48,10 +45,18 @@ void unpin_thread();                       // back to all CPUs of the process; n
 // anonymous memory on huge pages, bound to a NUMA node (-1 = no binding); nullptr when it does not fit
 void * numa_alloc(size_t bytes, int node);
 void   numa_release(void * p, size_t bytes);
-// To be called before a piece of such memory is touched: where the node has no huge pages ready, normal ones must do, since
-// the kernel would have to move other pages out of the way for every huge one, often longer than it takes to read the data
-// from the disk.  Returns whether huge pages are still in use.  p: multiple of huge_page() from the start.
-bool   numa_prepare(void * p, size_t bytes, int node);
+// Fetches such memory from the system before it is filled, piece by piece, one of these for each node.  Where no huge pages are free
+// Linux makes some by moving other pages out of the way.  That takes no longer than filling small ones, until only memory is left
+// that cannot be moved: then each try costs milliseconds and fails.  So a piece that takes too long gets small pages for the rest,
+// and so do ever more pieces behind it before the next try.  Without hurry, as long as nobody waits for the memory, each piece is
+// tried and has ten times as long, for it can be slow for some seconds.
+class HugePages {
+    int skip = 0, wait = 0;
+public:
+    size_t small = 0;                      // bytes that did not come on huge pages
+    void take(void * p, size_t bytes, int node, bool hurry);      // p: multiple of huge_page() from the start of the memory
+};
+void   make_room(size_t bytes);            // so much memory must be free: the system gives up files that it has cached
 size_t huge_page();                        // bytes of one: 2 MB, on ARM also 32 MB (with pages of 16 KB) or 512 MB (64 KB)
 size_t huge_bytes(const void * p, size_t bytes);    // how much of [p, p + bytes) lies on huge pages; all of it if the kernel cannot tell
 

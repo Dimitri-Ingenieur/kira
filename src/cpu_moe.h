@@ -35,10 +35,9 @@ struct CpuJob {                          // one expert for some tokens of the ba
 class CpuMoe {
 public:
     CpuMoe(Pool & p, float clamp) : pool(p), lim(clamp) {}
-    // quantises rows of the activations; call before run()
-    void set_input(const float * x, int n_rows, int n_embd);
-    // out[tok] += sum of w * expert(x[tok]); zero: clear the first n_rows of out before
-    void run(const CpuJob * jobs, int n_jobs, float * out, int n_rows, bool zero);
+    void reserve(int n_rows, int n_embd);                                    // room for so many rows of activations
+    void set_input(const float * x, int r0, int r1);                         // quantises the rows r0 .. r1-1 of x, before run() needs them
+    void run(const CpuJob * jobs, int n_jobs, float * out, int z0, int z1);  // out[tok] += sum of w * expert(x[tok]); clears the rows z0 .. z1-1 of out before
     bool exact = false;                  // checks only: plain float arithmetic instead of the integer kernels
 private:
     void run_exact(const CpuJob * jobs, int n_jobs, float * out);
@@ -48,9 +47,9 @@ private:
     int n_embd = 0, nb = 0;
     std::vector<int8_t> xq;
     std::vector<float> xs;
-    AlignedBuf act, aq, as;
+    AlignedBuf act[2], aq, as;
     std::vector<size_t> base;            // first activation row of each job
-    std::unique_ptr<std::atomic<int>[]> cnt;
+    std::unique_ptr<std::atomic<int>[]> cnt;     // rows of gate and up that 256 activations still need, and one until they are quantised
     size_t n_cnt = 0;
     struct alignas(64) Ctr { std::atomic<int> v; };
     Ctr c1[KIRA_MAXPART], c2[KIRA_MAXPART];

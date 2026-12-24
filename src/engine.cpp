@@ -57,7 +57,7 @@ Engine::Engine(const EngineOptions & o) : opt(o) {
     }
     work_n = vmax(U * 4 * D * 4, vis ? vis->work(o.pictures->rules) : 0);
     X = dev<float>(work_n / 4);
-    cur = dev<float>(U * D); att = dev<float>(U * D); sh = dev<float>(U * D); moe = dev<float>(U * D); moe_c = dev<float>(U * D);
+    cur = dev<float>(U * D); att = dev<float>(U * D); sh = dev<float>(U * D); moe = dev<float>(U * D);
     part = dev<float>(U * 80 * 25);
     mixA = dev<float>(U * KIRA_MIX); mixF = dev<float>(U * KIRA_MIX);
     qr = dev<float>(U * (size_t) h.q_lora); kv0 = dev<float>(U * (size_t) h.n_kv);
@@ -65,7 +65,7 @@ Engine::Engine(const EngineOptions & o) : opt(o) {
     p_att = dev<float>(A * (size_t) h.n_head * (size_t) (h.win + h.topk));
     oa = dev<float>(A * (size_t) (h.o_groups * h.o_lora));
     sh_g = dev<float>(U * (size_t) h.n_ff); sh_u = dev<float>(U * (size_t) h.n_ff);
-    ropeN = dev<float>(U * 64 * 3);
+    ropeN = dev<float>(round_up(U * 64 * 3, KIRA_BRING / 4));
     ring = dev<u16>((size_t) h.n_layer * (size_t) ring_n * (size_t) h.n_kv);
     comp.assign((size_t) h.n_layer, nullptr); skv = std::vector<float *>((size_t) h.n_layer, nullptr); sgate = skv;
     bool any = false;
@@ -87,17 +87,17 @@ Engine::Engine(const EngineOptions & o) : opt(o) {
     unp = (u32 *) dev<u8>(unp_n);
     xp_n = vmax((size_t) 32 << 20, (size_t) 128 * (size_t) vmax(h.D, h.n_head * h.n_kv));
     xp = (u32 *) dev<u8>(xp_n);
-    engram.reset(new Engram(*gguf, h, *io));
+    engram.reset(new Engram(*gguf, h, *pool));
     if (engram->cols()) {
-        eng_x = dev<float>((size_t) 256 * (size_t) (engram->cols() * h.e_dim));
+        eng_x = dev<float>(round_up((size_t) 256 * (size_t) (engram->cols() * h.e_dim), KIRA_BRING / 4));
         eng_y = dev<float>((size_t) 256 * 5 * D);
-        h_eng = host<float>((size_t) 256 * (size_t) (engram->cols() * h.e_dim) * 2);
+        h_eng = host<float>((size_t) 256 * (size_t) (engram->cols() * h.e_dim) * 2 + KIRA_BRING / 4);
     }
     h_emb = host<float>(U * D); h_cur = host<float>(U * D); h_moe = host<float>(U * D);
     h_route = host<float>(U * (size_t) h.n_expert);
-    h_rope = host<float>(U * 64 * 3);
-    logits_rows = 1;
-    h_logits = (float *) gpu->alloc_host((size_t) h.n_vocab * 4);
+    h_next = host<float>(round_up((size_t) GUESS * (size_t) h.n_expert, KIRA_BRING / 4));
+    h_rope = host<float>(round_up(U * 64 * 3, KIRA_BRING / 4));
+    room_for_logits(1);
     r_id.resize(U * (size_t) h.n_used);
     r_w.resize(r_id.size());
 
@@ -230,7 +230,7 @@ void Engine::rope_tables(int pos0, int n) {
     }
     ropeC = ropeN + n * 64;
     ropeB = ropeC + n * 64;
-    gpu->copy(Q_MAIN, ropeN, h_rope, (size_t) n * 64 * 4 * 3);
+    gpu->bring(ropeN, h_rope, (size_t) n * 64 * 4 * 3);
 }
 int Engine::need(int il, int end, bool all) const {
     const HParams & h = hp();
@@ -308,9 +308,13 @@ void Engine::attention(int il, int a, int b, int n) {
 
     if (r && h.kv_src[(size_t) il] == il) {       // new compressed rows; source layers always see the whole batch
         KIRA_ASSERT(a == 0);
-        const size_t off = (size_t) (pos0 % ring_n) * (size_t) h.n_kv;      // eval() never lets a batch wrap around
-        mul(l.cmp_kv, cur, h.D, skv[(size_t) il] + off, h.n_kv, n);
-        if (r > 1) mul(l.cmp_gate, cur, h.D, sgate[(size_t) il] + off, h.n_kv, n);
+        for (int i = 0, m; i < n; i += m) {       // two pieces where the state rings begin anew
+            const int at = (pos0 + i) % ring_n;
+            m = vmin(n - i, ring_n - at);
+            const size_t off = (size_t) at * (size_t) h.n_kv;
+            mul(l.cmp_kv, cur + (size_t) i * D, h.D, skv[(size_t) il] + off, h.n_kv, m);
+            if (r > 1) mul(l.cmp_gate, cur + (size_t) i * D, h.D, sgate[(size_t) il] + off, h.n_kv, m);
+        }
         CompressArgs c = {};
         c.skv = skv[(size_t) il]; c.sgate = sgate[(size_t) il]; c.norm = l.cmp_norm; c.latent = latent; c.ikey = ikey; c.ik_norm = l.ik_norm;
         c.comp = comp[(size_t) il]; c.state_n = ring_n; c.ratio = r; c.n_kv = h.n_kv; c.n_ik = h.n_ik; c.rms_eps = h.eps;
@@ -352,31 +356,39 @@ void Engine::attention(int il, int a, int b, int n) {
 }
 
 // ---------------------------------------------------------------------------------------------------- routing
+static float prob(float x) { return sqrtf(x > 0 ? x + log1pf(expf(-x)) : log1pf(expf(x))); }      // the root of softplus
+// The U best experts of a token from its router logits z, the best one first; w: their probabilities.
+static void best_experts(const float * z, const float * bias, int E, int U, int * id, float * w) {
+    // prob() between -16 and 16, to 1e-5 when interpolated: enough to see which few experts can be among the best
+    static const std::vector<float> tab = [] { std::vector<float> t; for (int i = 0; i <= 1025; i++) t.push_back(prob((float) i / 32 - 16)); return t; }();
+    float pr[1024], sc[1024], top[KIRA_MAXJOB];                       // top: the best scores, the lowest first
+    int may[1024], m = 0;
+    KIRA_ASSERT(E <= 1024 && U <= KIRA_MAXJOB);
+    std::fill(top, top + U, -INFINITY);
+    for (int e = 0; e < E; e++) {
+        const float p = (z[e] + 16) * 32;
+        const int i = (int) p;
+        sc[e] = (fabsf(z[e]) < 16 ? tab[(size_t) i] + (p - (float) i) * (tab[(size_t) i + 1] - tab[(size_t) i]) : prob(z[e])) + bias[e];
+        if (sc[e] > top[0]) { int u = 0; for (; u + 1 < U && top[u + 1] < sc[e]; u++) top[u] = top[u + 1]; top[u] = sc[e]; }
+    }
+    for (int e = 0; e < E; e++) if (!(sc[e] < top[0] - 1e-3f)) { may[m++] = e; pr[e] = prob(z[e]); sc[e] = pr[e] + bias[e]; }
+    for (int u = 0; u < U; u++) {
+        int b = may[0];
+        for (int i = 1; i < m; i++) if (sc[may[i]] > sc[b]) b = may[i];
+        id[u] = b;
+        w[u] = pr[b];
+        sc[b] = -INFINITY;
+    }
+}
 void Engine::route(int il, int first, int n) {    // router logits in h_route -> experts and weights
     const HParams & h = hp();
     const LayerWeights & l = model->layer[(size_t) il];
     const int * tok = hist.data() + hist.size() - (size_t) (first + n) + first;      // the batch ends where the text ends
     const int E = h.n_expert, U = h.n_used;
     auto one = [&](int t) {
-        const float * bias = (tok[t] < 0 && !l.bias_vl.empty() ? l.bias_vl : l.bias).data();
-        const float * z = h_route + (size_t) (first + t) * (size_t) E;
-        float pr[1024], sc[1024];
-        KIRA_ASSERT(E <= 1024);
-        for (int e = 0; e < E; e++) {
-            const float x = z[e], sp = x > 0 ? x + log1pf(expf(-x)) : log1pf(expf(x));      // softplus
-            pr[e] = sqrtf(sp);
-            sc[e] = pr[e] + bias[e];
-        }
-        int * id = &r_id[(size_t) (t * U)];
         float * w = &r_w[(size_t) (t * U)], sum = 0;
-        for (int u = 0; u < U; u++) {
-            int b = 0;
-            for (int e = 1; e < E; e++) if (sc[e] > sc[b]) b = e;
-            id[u] = b;
-            w[u] = pr[b];
-            sum += pr[b];
-            sc[b] = -INFINITY;
-        }
+        best_experts(h_route + (size_t) (first + t) * (size_t) E, (tok[t] < 0 && !l.bias_vl.empty() ? l.bias_vl : l.bias).data(), E, U, &r_id[(size_t) (t * U)], w);
+        for (int u = 0; u < U; u++) sum += w[u];
         const float f = h.w_norm && U > 1 ? h.w_scale / (sum + 1e-20f) : h.w_scale;
         for (int u = 0; u < U; u++) w[u] *= f;
     };
@@ -384,18 +396,53 @@ void Engine::route(int il, int first, int n) {    // router logits in h_route ->
     std::atomic<int> next{0};
     pool->each([&](int) { for (int t; (t = next.fetch_add(4)) < n;) for (int i = t; i < vmin(t + 4, n); i++) one(i); });
 }
+// Prompts: which experts will layer il need for the tokens [first, n) of the batch?  Its router tells nine out of ten already from
+// the input of the layer before.  A sample of the tokens is enough.  Returns the event behind it; guessed() has the answer then.
+u64 Engine::guess(int il, int first, int n) {
+    const HParams & h = hp();
+    if (il >= h.n_layer || first >= n) return 0;
+    guess_step = (n - first + GUESS - 1) / GUESS;
+    guess_n = (n - first + guess_step - 1) / guess_step;
+    guess_tok = hist.data() + hist.size() - (size_t) (n - first);
+    mul(model->layer[(size_t) il].router, cur + (size_t) first * (size_t) h.D, h.D * guess_step, part, h.n_expert, guess_n);
+    gpu->bring(h_next, part, (size_t) guess_n * (size_t) h.n_expert * 4);
+    return gpu->mark(Q_MAIN);
+}
+std::vector<int> Engine::guessed(int il) {        // the most wanted first
+    const HParams & h = hp();
+    const LayerWeights & l = model->layer[(size_t) il];
+    const size_t E = (size_t) h.n_expert;
+    std::vector<int> cnt(E * (size_t) pool->size(), 0), v;
+    std::atomic<int> next{0};
+    pool->each([&](int id) {
+        int e[KIRA_MAXJOB];
+        float w[KIRA_MAXJOB];
+        for (int t; (t = next.fetch_add(4)) < guess_n;) for (int i = t; i < vmin(t + 4, guess_n); i++) {
+            best_experts(h_next + (size_t) i * E, (guess_tok[i * guess_step] < 0 && !l.bias_vl.empty() ? l.bias_vl : l.bias).data(), h.n_expert, h.n_used, e, w);
+            for (int u = 0; u < h.n_used; u++) cnt[(size_t) id * E + (size_t) e[u]]++;
+        }
+    });
+    for (size_t i = E; i < cnt.size(); i++) cnt[i % E] += cnt[i];
+    for (int e = 0; e < h.n_expert; e++) if (cnt[(size_t) e]) v.push_back(e);
+    std::sort(v.begin(), v.end(), [&](int a, int b) { return cnt[(size_t) a] > cnt[(size_t) b]; });
+    return v;
+}
 
 // ---------------------------------------------------------------------------------------------------- forward pass
+void Engine::room_for_logits(size_t rows) {
+    if (rows <= logits_rows) return;
+    gpu->finish(Q_MAIN);
+    gpu->release_host(h_logits);
+    h_logits = nullptr;                           // in case there is no memory for more
+    logits_rows = 0;
+    h_logits = (float *) gpu->alloc_host(rows * (size_t) hp().n_vocab * 4);
+    logits_rows = rows;
+}
 void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist; end = length of the text this call belongs to
     const HParams & h = hp();
     const int pos0 = (int) hist.size() - n;
     const size_t D = (size_t) h.D;
     const bool small = n * h.n_used <= KIRA_MAXJOB && n <= 4;
-    if (engram->cols()) {
-        std::vector<int> t((size_t) (n + h.e_ngram - 1), -1);
-        for (int i = 0; i < (int) t.size(); i++) { const int p = pos0 - (h.e_ngram - 1) + i; if (p >= 0) t[(size_t) i] = hist[(size_t) p]; }
-        engram->start(t.data(), pos0, n);
-    }
     rope_tables(pos0, n);
     embed(pos0, n);
     EmbedArgs em = {h_emb, X, h.D};
@@ -420,7 +467,7 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
                 if (c > a) gpu->finish(Q_MAIN);   // the staging buffer may still be read
                 engram->get(e, c, m, hx);
                 prof.engram += now_s() - t0;
-                gpu->copy(Q_MAIN, eng_x, hx, (size_t) m * (size_t) cols * 4);
+                gpu->bring(eng_x, hx, (size_t) m * (size_t) cols * 4);
                 mul(l.engram, eng_x, cols, eng_y, 5 * h.D, m);
                 for (int i = 0, k; i < m; i = k) {
                     for (k = i; k < m && (tok[k] < 0) == (tok[i] < 0); k++) {}
@@ -447,10 +494,7 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
         DUMP("ffn_norm", il, cur, h.D, n);
         const size_t o = (size_t) b * D;
         mul(l.router, cur + o, h.D, small ? h_route + (size_t) b * (size_t) h.n_expert : part, h.n_expert, m);   // small: straight into host memory
-        if (!small) {
-            gpu->copy(Q_MAIN, h_route + (size_t) b * (size_t) h.n_expert, part, (size_t) m * (size_t) h.n_expert * 4);
-            gpu->copy(Q_MAIN, h_cur + o, cur + o, (size_t) m * D * 4);
-        }
+        if (!small) gpu->copy(Q_MAIN, h_route + (size_t) b * (size_t) h.n_expert, part, (size_t) m * (size_t) h.n_expert * 4);
         const u64 ev = gpu->mark(Q_MAIN);
         // the shared expert does not need the routing
         if (l.sh_gate.type == l.sh_up.type && m <= 12) {
@@ -468,9 +512,10 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
             gpu->run(KN_ACT, (u32) m, 256, z);
         }
         mul(l.sh_down, sh_g, h.n_ff, sh + o, h.D, m);
+        const u64 ev_next = small ? 0 : guess(il + 1, vmin(n, vmax(0, need(il + 2, end, all) - pos0)), n);
 
         double t0 = now_s();
-        gpu->wait(ev);
+        if (small) gpu->wait(ev); else while (!gpu->done(ev)) { exp->feed(); cpu_relax(); }
         double t1 = now_s();
         prof.route_wait += t1 - t0;
         route(il, b, m);
@@ -478,8 +523,8 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
         const Route r = {r_id.data(), r_w.data()};
         if (small) on_gpu = exp->few(il, m, cur + o, h_cur + o, r, moe + o, h_moe + o, on_cpu);
         else {
-            exp->many(il, m, cur + o, h_cur + o, r, moe + o, h_moe + o, on_cpu);
-            if (on_cpu) gpu->copy(Q_MAIN, moe_c + o, h_moe + o, (size_t) m * D * 4);
+            exp->many(il, m, cur + o, h_cur, r, moe + o, h_moe);
+            if (ev_next) { gpu->wait(ev_next); exp->ahead(il + 1, guessed(il + 1)); }
         }
         prof.few += now_s() - t1;
         DUMP("ffn_moe_logits", il, h_route, h.n_expert, n);
@@ -493,20 +538,22 @@ void Engine::forward(int n, int end, bool all) {   // the last n tokens of hist;
         }
 #endif
         const HcWeights * next = il + 1 < h.n_layer && h.e_index[(size_t) il + 1] < 0 ? &model->layer[(size_t) il + 1].hc_attn : nullptr;
-        hcpost(b, m, sh, on_gpu ? moe : nullptr, on_cpu ? (small ? h_moe : moe_c) : nullptr, mixF, next);
+        hcpost(b, m, sh, on_gpu ? moe : nullptr, on_cpu ? h_moe : nullptr, mixF, next);
         DUMP("l_out", il, X, h.D, 4, n);
         // h_moe is read by the kernel just queued; the next layer writes it only after its own routing event, which lies behind
     }
     if (last_b < n && need(h.n_layer, end, all) - pos0 < n) {
         const int m = n - last_b;
-        if ((size_t) m > logits_rows) {
-            gpu->finish(Q_MAIN);
-            gpu->release_host(h_logits);
-            logits_rows = (size_t) m;
-            h_logits = (float *) gpu->alloc_host(logits_rows * (size_t) h.n_vocab * 4);
-        }
+        room_for_logits((size_t) m);
         hcfin(last_b, m, nullptr, nullptr, mixF, model->output_norm, false);
-        for (int c = 0; c < m; c += 64) mul(model->output, cur + (size_t) (last_b + c) * D, h.D, h_logits + (size_t) c * (size_t) h.n_vocab, h.n_vocab, vmin(64, m - c));
+        for (int c = 0; c < m; c += 64) {         // many tokens by way of X, which is free by now: the tensor cores write 8 bytes at a time, too few for host memory
+            const int k = vmin(64, m - c);
+            const size_t bytes = (size_t) k * (size_t) h.n_vocab * 4;
+            float * out = h_logits + (size_t) c * (size_t) h.n_vocab;
+            const bool direct = k <= 12 || bytes > work_n;
+            mul(model->output, cur + (size_t) (last_b + c) * D, h.D, direct ? out : X, h.n_vocab, k);
+            if (!direct) gpu->copy(Q_MAIN, out, X, bytes);
+        }
     }
     gpu->finish(Q_MAIN);
 #ifdef KIRA_DUMP
@@ -572,9 +619,15 @@ const float * Engine::eval(const int * tok, int n, bool all) {
     if (from > full_from && from > start) full_from = from;
     std::vector<float> keep;
     for (int i = 0; i < n;) {
-        const int room = ring_n - (start + i) % ring_n;                  // state rows of a batch must not wrap around
-        const int m = vmin(vmin(n - i, batch ? ub : 4), room);
+        const int m = vmin(n - i, batch ? ub : 4);
         if (!look(tok + i, m, [&] { return !on_progress || on_progress(i, n); })) return nullptr;
+        if (engram->cols()) {                     // the rows of this batch, and those of the next while the GPU works on this one
+            const int before = h.e_ngram - 1, k = vmin(n - i - m, batch ? ub : 4);
+            std::vector<int> t((size_t) (before + m + k), -1);
+            for (int j = 0; j < (int) t.size(); j++) { const int p = i - before + j; if (p >= 0) t[(size_t) j] = tok[p]; else if (start + p >= 0) t[(size_t) j] = hist[(size_t) (start + p)]; }
+            engram->start(t.data(), start + i, m);
+            if (k) engram->ahead(t.data() + m, start + i + m, k);
+        }
         hist.insert(hist.end(), tok + i, tok + i + m);
         forward(m, end, all);
         if (all && m < n) keep.insert(keep.end(), h_logits, h_logits + (size_t) m * (size_t) h.n_vocab);
@@ -582,7 +635,7 @@ const float * Engine::eval(const int * tok, int n, bool all) {
         if (i < n && on_progress && !on_progress(i, n)) return nullptr;
     }
     if (!keep.empty()) {
-        if (logits_rows < (size_t) n) { gpu->release_host(h_logits); logits_rows = (size_t) n; h_logits = (float *) gpu->alloc_host(logits_rows * (size_t) h.n_vocab * 4); }
+        room_for_logits((size_t) n);
         memcpy(h_logits, keep.data(), keep.size() * 4);
     }
     prof.total += now_s() - t0;

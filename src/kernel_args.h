@@ -30,6 +30,7 @@ enum KernelId : int {
     KN_ROPE,        // rotation of the queries of many tokens
     KN_FILL,        // zero floats
     KN_ADD,         // y += a + b
+    KN_ROWS,        // copies or adds rows, also from and to host memory
     KN_EMBED,       // four copies of the token embeddings
     KN_VNORM,       // vision: residual sum and norm
     KN_VQKV,        // vision: queries, keys and values per head, with their rotation
@@ -178,6 +179,12 @@ struct GemmArgs {
 };
 struct RopeArgs { float * q; const float * rope; int n_head, dim, stride; };
 struct FillArgs { float * p; size_t n; };
+struct RowsArgs {                   // y[to[i]] = x[from[i]], or += if add
+    float * y;
+    const float * x;
+    const int * to, * from;         // rows; null = 0, 1, 2 ...
+    int D, add;                     // floats per row, a multiple of 4
+};
 struct AddArgs { float * y; const float * a; const float * b; size_t n; };     // b may be null
 // The vision encoder: heads of 64 dimensions, D = 64 * heads <= 1024
 struct VNormArgs {

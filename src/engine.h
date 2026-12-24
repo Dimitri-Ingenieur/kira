@@ -61,6 +61,7 @@ private:
     struct Opt { float scale = 1; const float * rope = nullptr; int rope_mod = 0, grp_panels = 0, grp_cols = 0; };
     void mul(const Dense & w, const float * x, int xs, float * y, int ys, int n, const Opt & o);
     void mul(const Dense & w, const float * x, int xs, float * y, int ys, int n) { mul(w, x, xs, y, ys, n, Opt()); }
+    void room_for_logits(size_t rows);
     void forward(int n, int end, bool all);
     void attention(int il, int a, int b, int n);
     void select_rows(int il, int b, int n);
@@ -68,6 +69,11 @@ private:
     void hcpost(int first, int n, const float * a, const float * b, const float * c, const float * mix, const HcWeights * next);
     void hcfin(int first, int n, const HcWeights * w, float * mix, const float * pre, const float * norm, bool to_host);
     void route(int il, int first, int n);
+    u64  guess(int il, int first, int n);
+    std::vector<int> guessed(int il);
+    static constexpr int GUESS = 1024;            // most tokens of a guess
+    int guess_n = 0, guess_step = 1;              // so many tokens, every guess_step-th one
+    const int * guess_tok = nullptr;              // the first of them
     void embed(int pos0, int n);
     bool look(const int * tok, int n, const std::function<bool()> & go_on);
     int  need(int il, int end, bool all) const;   // first position whose input to layer il is needed
@@ -103,7 +109,7 @@ private:
     int  resume(const Talk & t, int c);
 
     // device buffers
-    float * X = nullptr, * cur = nullptr, * att = nullptr, * sh = nullptr, * moe = nullptr, * moe_c = nullptr;
+    float * X = nullptr, * cur = nullptr, * att = nullptr, * sh = nullptr, * moe = nullptr;
     float * part = nullptr, * mixA = nullptr, * mixF = nullptr;
     float * qr = nullptr, * kv0 = nullptr, * q = nullptr, * p_att = nullptr, * v_att = nullptr, * oa = nullptr;
     float * sh_g = nullptr, * sh_u = nullptr;
@@ -120,7 +126,7 @@ private:
     u32 * xp = nullptr;                           // inputs of many tokens side by side
     size_t xp_n = 0;
     // host buffers
-    float * h_emb = nullptr, * h_cur = nullptr, * h_route = nullptr, * h_moe = nullptr, * h_logits = nullptr, * h_rope = nullptr, * h_eng = nullptr;
+    float * h_emb = nullptr, * h_cur = nullptr, * h_route = nullptr, * h_next = nullptr, * h_moe = nullptr, * h_logits = nullptr, * h_rope = nullptr, * h_eng = nullptr;
     std::vector<int> r_id;
     std::vector<float> r_w;
     size_t logits_rows = 0;

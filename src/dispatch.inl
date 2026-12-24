@@ -31,6 +31,7 @@ switch (k) {
     case KN_ROPE:     GO((k_rope), RopeArgs); break;
     case KN_FILL:     GO((k_fill), FillArgs); break;
     case KN_ADD:      GO((k_add), AddArgs); break;
+    case KN_ROWS:     GO((k_rows), RowsArgs); break;
     case KN_EMBED:    GO((k_embed), EmbedArgs); break;
     case KN_VNORM:    GO((k_vnorm), VNormArgs); break;
     case KN_VQKV:     GO((k_vqkv), VQkvArgs); break;
