@@ -20,6 +20,51 @@ static size_t args_size(KernelId k, int type, bool il) {
     return r;
 }
 
+// Which words of 8 bytes in an argument block are addresses.  The others are numbers, or gaps with whatever stood there before:
+// by chance they look like an address, so they must not be taken for one.
+typedef std::vector<size_t> Words;
+template <class A> static Words addresses() = delete;      // a struct without a list does not compile
+#define AT(m) offsetof(T, m) / 8
+#define ADDRESSES(A, ...) template <> Words addresses<A>() { typedef A T; return {__VA_ARGS__}; }
+#define ADDRESSES_AND_JOBS(A, ...) template <> Words addresses<A>() { \
+    typedef A T; \
+    Words r = {__VA_ARGS__}; \
+    for (size_t i = 0; i < KIRA_MAXJOB; i++) r.push_back(AT(job) + i * sizeof(Job) / 8 + offsetof(Job, base) / 8); \
+    return r; \
+}
+ADDRESSES(MatvecArgs, AT(w), AT(x), AT(y), AT(rope))
+ADDRESSES_AND_JOBS(GateUpArgs, AT(x), AT(a))
+ADDRESSES_AND_JOBS(DownArgs, AT(a), AT(y))
+ADDRESSES(ActArgs, AT(g), AT(u), AT(a))
+ADDRESSES(HcPostArgs, AT(X), AT(a), AT(b), AT(c), AT(mix), AT(fn), AT(part))
+ADDRESSES(HcFinArgs, AT(X), AT(part), AT(mix), AT(scale), AT(base), AT(pre), AT(norm), AT(cur), AT(cur_host))
+ADDRESSES(EngramArgs, AT(X), AT(kv), AT(gate))
+ADDRESSES(PrepArgs, AT(qr), AT(qr_norm), AT(kv), AT(kv_norm), AT(ring), AT(rope))
+ADDRESSES(CompressArgs, AT(skv), AT(sgate), AT(norm), AT(latent), AT(ikey), AT(ik_norm), AT(comp), AT(rope))
+ADDRESSES(ScoreArgs, AT(iq), AT(iw), AT(comp), AT(cand), AT(score))
+ADDRESSES(TopkArgs, AT(score), AT(out), AT(cand))
+ADDRESSES(AttnArgs, AT(q), AT(ring), AT(comp), AT(sel), AT(sinks), AT(p), AT(out), AT(rope))
+ADDRESSES(DeqArgs, AT(w), AT(out))
+ADDRESSES(GatherArgs, AT(x), AT(u), AT(out), AT(tok))
+ADDRESSES(GemmArgs, AT(w), AT(w2), AT(x), AT(y), AT(y2), AT(tok), AT(tw))
+ADDRESSES(RopeArgs, AT(q), AT(rope))
+ADDRESSES(FillArgs, AT(p))
+ADDRESSES(AddArgs, AT(y), AT(a), AT(b))
+ADDRESSES(EmbedArgs, AT(e), AT(X))
+ADDRESSES(VNormArgs, AT(x), AT(add), AT(bias), AT(w), AT(y))
+ADDRESSES(VQkvArgs, AT(qkv), AT(bias), AT(rope), AT(q), AT(k), AT(v))
+ADDRESSES(VAttnArgs, AT(q), AT(k), AT(v), AT(y))
+#undef ADDRESSES_AND_JOBS
+#undef ADDRESSES
+#undef AT
+static Words addresses(KernelId k, int type, bool il) {
+    Words r;
+#define GO(K, A) r = addresses<A>()
+#include "dispatch.inl"
+#undef GO
+    return r;
+}
+
 // Every kernel runs on the GPU and once more on the CPU with the same inputs; all memory its arguments point to is
 // compared afterwards.  The CPU works on copies ("twins") of all GPU buffers.
 struct KStat { u64 runs = 0, words = 0, all = 0; double err = 0, t = 0; u64 bad = 0; };
@@ -137,7 +182,7 @@ public:
         std::vector<u64> a(n / 8 + 1);
         memcpy(a.data(), args, n);
         std::vector<Block *> hit;
-        for (size_t i = 0; i < n / 8; i++) if (Block * b = find((void *) a[i])) {
+        for (size_t i : addresses(k, type, il)) if (Block * b = find((void *) a[i])) {
             if (std::find(hit.begin(), hit.end(), b) == hit.end()) hit.push_back(b);
             a[i] = (u64) (b->twin + ((u8 *) a[i] - b->p));
         }
